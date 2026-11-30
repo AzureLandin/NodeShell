@@ -107,6 +107,14 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 
+	lines, readErrCh := s.startReader(in, serveCtx, cancelServe)
+	return s.serveLoop(serveCtx, lines, readErrCh)
+}
+
+// startReader pumps raw records from in on its own goroutine. Closing stdin
+// ends the channel; a read error is also reported on readErrCh (buffered, so
+// reporting never blocks) for the serve loop to fail the session with.
+func (s *Server) startReader(in io.Reader, serveCtx context.Context, cancelServe context.CancelFunc) (<-chan lineResult, <-chan error) {
 	lines := make(chan lineResult)
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -116,64 +124,97 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 			line, err := readLine(br, MaxRequestBytes)
 			if err != nil {
 				if !errors.Is(err, io.EOF) {
-					select {
-					case readErrCh <- err:
-					default:
-					}
+					reportReadError(readErrCh, err)
 				}
 				// Only abort when a tools/call is actually running. A clean
 				// batch EOF (all requests already queued) must not cancel the
 				// call that the main loop is about to finish — but a disconnect
 				// mid-run_command must stop the remote command immediately.
-				s.inflightMu.Lock()
-				busy := len(s.inflight) > 0
-				s.inflightMu.Unlock()
-				if busy {
-					cancelServe()
-				}
+				s.cancelIfBusy(cancelServe)
 			} else if s.tryHandleCancelled(line) {
 				// Cancelled while tools/call is blocked: do not enqueue, the
 				// handler's request ctx is already cancelled.
 				continue
 			}
-			select {
-			case lines <- lineResult{line: line, err: err}:
-			case <-serveCtx.Done():
-				return
-			}
-			if err != nil {
+			if !sendLine(serveCtx, lines, lineResult{line: line, err: err}) || err != nil {
 				return
 			}
 		}
 	}()
+	return lines, readErrCh
+}
 
+// reportReadError keeps the first pending read error without blocking the
+// reader; the serve loop drains it once after the reader has stopped.
+func reportReadError(ch chan<- error, err error) {
+	select {
+	case ch <- err:
+	default:
+	}
+}
+
+// cancelIfBusy cancels the serve context only while a tools/call is in flight.
+func (s *Server) cancelIfBusy(cancelServe context.CancelFunc) {
+	s.inflightMu.Lock()
+	busy := len(s.inflight) > 0
+	s.inflightMu.Unlock()
+	if busy {
+		cancelServe()
+	}
+}
+
+// sendLine hands one record to the serve loop, reporting false when the serve
+// context ended first so the reader stops instead of blocking on the send.
+func sendLine(ctx context.Context, lines chan<- lineResult, res lineResult) bool {
+	select {
+	case lines <- res:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// serveLoop consumes reader records until the session ends normally (context
+// cancelled or channel closed, both nil unless a read error is pending) or
+// abnormally (an error returned through fail).
+func (s *Server) serveLoop(ctx context.Context, lines <-chan lineResult, readErrCh <-chan error) error {
 	for {
 		select {
-		case <-serveCtx.Done():
-			if err := drainReadErr(readErrCh); err != nil {
-				return s.fail(err)
-			}
-			return nil
+		case <-ctx.Done():
+			return s.finish(readErrCh)
 		case r, ok := <-lines:
 			if !ok {
-				if err := drainReadErr(readErrCh); err != nil {
-					return s.fail(err)
-				}
-				return nil
+				return s.finish(readErrCh)
 			}
-			if r.err != nil && !errors.Is(r.err, io.EOF) {
-				return s.fail(r.err)
-			}
-			if len(r.line) > 0 {
-				if err := s.handleLine(serveCtx, r.line); err != nil {
-					return s.fail(err)
-				}
+			if err := s.handleFrame(ctx, r); err != nil {
+				return s.fail(err)
 			}
 			if errors.Is(r.err, io.EOF) {
 				return nil
 			}
 		}
 	}
+}
+
+// finish turns a normal end of the loop into the session result: a pending
+// read error still fails the session, otherwise it is a clean nil.
+func (s *Server) finish(readErrCh <-chan error) error {
+	if err := drainReadErr(readErrCh); err != nil {
+		return s.fail(err)
+	}
+	return nil
+}
+
+// handleFrame applies one reader record: a non-EOF read error fails the
+// session, a blank record is skipped, and a payload is dispatched.
+func (s *Server) handleFrame(ctx context.Context, r lineResult) error {
+	if r.err != nil && !errors.Is(r.err, io.EOF) {
+		return r.err
+	}
+	if len(r.line) == 0 {
+		return nil
+	}
+	return s.handleLine(ctx, r.line)
 }
 
 // fail logs the reason a session ended abnormally to errOut (never stdout)
