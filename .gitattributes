@@ -1,0 +1,4 @@
+# Go tooling (gofmt, the compiler's //go:build handling) expects LF. Windows
+# checkouts default to core.autocrlf=true, which would rewrite every .go file
+# to CRLF and make `gofmt -l` report the whole tree as unformatted.
+*.go text eol=lf
