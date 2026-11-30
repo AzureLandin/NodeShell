@@ -438,7 +438,6 @@ func TestCallRejectsNullOptionalFields(t *testing.T) {
 		{"connect acceptHostKey null", "connect_host", map[string]any{"hostId": "h1", "acceptHostKey": nil}},
 		{"run timeoutMs null", "run_command", map[string]any{"sessionId": sid, "command": "ls", "timeoutMs": nil}},
 		{"sftp_list path null", "sftp_list", map[string]any{"sessionId": sid, "path": nil}},
-		{"sftp_list chdir null", "sftp_list", map[string]any{"sessionId": sid, "chdir": nil}},
 		{"sftp_upload remoteName null", "sftp_upload", map[string]any{"sessionId": sid, "localPath": "/home/me/a.txt", "remoteName": nil}},
 	}
 	for _, tc := range cases {
@@ -536,33 +535,34 @@ func TestCallSensitiveToolsHonourPermissionGate(t *testing.T) {
 	}
 }
 
-// TestCallSftpListChdirFalse: chdir:false lists the path in place and does
-// not Chdir, so a GUI-shared cwd is left alone. Absent chdir still chdirs.
+// TestCallSftpListChdirFalse: CallOpts{NoChdir: true} lists the path in place
+// and does not Chdir, so a GUI-shared cwd is left alone. External MCP callers
+// cannot bypass chdir via args["chdir"].
 func TestCallSftpListChdirFalse(t *testing.T) {
 	m := newFakeManager()
 	sf := &fakeSFTP{cwd: "/home/user", entries: []sftpservice.Entry{{Name: "a.txt"}}}
 	rt := newTestRuntime(2, time.Minute, m, sf, nil)
 	sid := connectOK(t, rt, "h1")
 
-	if _, err := rt.Call(context.Background(), "sftp_list", map[string]any{
-		"sessionId": sid, "path": "docs", "chdir": false,
-	}); err != nil {
-		t.Fatalf("Call(sftp_list chdir:false): %v", err)
+	if _, err := rt.CallWith(context.Background(), "sftp_list", map[string]any{
+		"sessionId": sid, "path": "docs",
+	}, CallOpts{NoChdir: true}); err != nil {
+		t.Fatalf("CallWith(sftp_list NoChdir): %v", err)
 	}
 	if len(sf.chdirs) != 0 {
-		t.Fatalf("chdir:false must not Chdir, got %v", sf.chdirs)
+		t.Fatalf("NoChdir must not Chdir, got %v", sf.chdirs)
 	}
 	if len(sf.lists) != 1 || sf.lists[0] != "docs" {
-		t.Fatalf("chdir:false must List the given path, got %v", sf.lists)
+		t.Fatalf("NoChdir must List the given path, got %v", sf.lists)
 	}
 
 	if _, err := rt.Call(context.Background(), "sftp_list", map[string]any{
-		"sessionId": sid, "path": "docs",
+		"sessionId": sid, "path": "docs", "chdir": false,
 	}); err != nil {
 		t.Fatalf("Call(sftp_list default chdir): %v", err)
 	}
 	if len(sf.chdirs) != 1 || sf.chdirs[0] != "docs" {
-		t.Fatalf("absent chdir must still Chdir, got %v", sf.chdirs)
+		t.Fatalf("external Call must ignore args[chdir] and still Chdir, got %v", sf.chdirs)
 	}
 	if len(sf.lists) != 2 || sf.lists[1] != "" {
 		t.Fatalf("default chdir must List cwd after Chdir, got %v", sf.lists)

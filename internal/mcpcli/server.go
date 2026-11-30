@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"sync"
+
+	"nodeshell/internal/apperror"
 )
 
 // Protocol constants. Only the 2024-11-05 revision is spoken; a client
@@ -106,12 +108,19 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	defer cancelServe()
 
 	lines := make(chan lineResult)
+	readErrCh := make(chan error, 1)
 	go func() {
 		defer close(lines)
 		br := bufio.NewReader(in)
 		for {
 			line, err := readLine(br, MaxRequestBytes)
 			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					select {
+					case readErrCh <- err:
+					default:
+					}
+				}
 				// Only abort when a tools/call is actually running. A clean
 				// batch EOF (all requests already queued) must not cancel the
 				// call that the main loop is about to finish — but a disconnect
@@ -141,9 +150,15 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	for {
 		select {
 		case <-serveCtx.Done():
+			if err := drainReadErr(readErrCh); err != nil {
+				return s.fail(err)
+			}
 			return nil
 		case r, ok := <-lines:
 			if !ok {
+				if err := drainReadErr(readErrCh); err != nil {
+					return s.fail(err)
+				}
 				return nil
 			}
 			if r.err != nil && !errors.Is(r.err, io.EOF) {
@@ -166,6 +181,15 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 func (s *Server) fail(err error) error {
 	fmt.Fprintf(s.errOut, "nodeshell: mcp transport: %v\n", err)
 	return err
+}
+
+func drainReadErr(ch <-chan error) error {
+	select {
+	case err := <-ch:
+		return err
+	default:
+		return nil
+	}
 }
 
 // lineResult is one record read by the reader goroutine; err is io.EOF when
@@ -239,7 +263,7 @@ func rpcIDKey(id json.RawMessage) string {
 // so an in-flight tools/call (blocked in the main loop) can be aborted. Returns
 // true when the line was a cancel notification (consumed, not enqueued).
 func (s *Server) tryHandleCancelled(line []byte) bool {
-	if isBlank(line) {
+	if isBlank(line) || !bytes.Contains(line, []byte("notifications/cancelled")) {
 		return false
 	}
 	var msg rpcMessage
@@ -273,19 +297,24 @@ func (s *Server) handleCancelled(params json.RawMessage) {
 
 // handleLine parses and dispatches one request line.
 func (s *Server) handleLine(ctx context.Context, line []byte) error {
-	if isBlank(line) {
+	trimmed := bytes.TrimLeft(line, " \t\r")
+	if len(trimmed) == 0 {
 		return nil
 	}
-	var probe any
-	if err := json.Unmarshal(line, &probe); err != nil {
-		return s.writeError(nil, -32700, "Parse error")
-	}
-	if _, ok := probe.(map[string]any); !ok {
+	if trimmed[0] != '{' {
+		var probe any
+		if err := json.Unmarshal(trimmed, &probe); err != nil {
+			return s.writeError(nil, -32700, "Parse error")
+		}
 		return s.writeError(nil, -32600, "Invalid Request")
 	}
 	var msg rpcMessage
-	if err := json.Unmarshal(line, &msg); err != nil {
-		return s.writeError(nil, -32600, "Invalid Request")
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return s.writeError(nil, -32600, "Invalid Request")
+		}
+		return s.writeError(nil, -32700, "Parse error")
 	}
 	if msg.JSONRPC != "2.0" || msg.Method == "" {
 		return s.writeError(nil, -32600, "Invalid Request")
@@ -423,9 +452,8 @@ func toolErrorResult(err error) map[string]any {
 // formatToolError renders "CODE: message" for coded errors and the bare
 // message otherwise (TS formatError parity).
 func formatToolError(err error) string {
-	var coded interface{ ErrorCode() string }
-	if errors.As(err, &coded) && coded.ErrorCode() != "" {
-		return coded.ErrorCode() + ": " + err.Error()
+	if code := apperror.CodeOf(err); code != "" {
+		return code + ": " + err.Error()
 	}
 	return err.Error()
 }

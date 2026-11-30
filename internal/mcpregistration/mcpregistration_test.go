@@ -163,6 +163,13 @@ args = [
   "--mcp",
 ]
 `, true, false},
+		{"indented keys and multiline args", `  [mcp_servers.nodeshell]
+  command = "C:\\Program Files\\NodeShell\\nodeshell.exe"
+  args = [
+    # comment inside array
+    "--mcp",
+  ]
+`, true, false},
 		{"block with comments", `# header comment
 [mcp_servers.nodeshell] # inline
 command = "C:\\Program Files\\NodeShell\\nodeshell.exe" # trailing

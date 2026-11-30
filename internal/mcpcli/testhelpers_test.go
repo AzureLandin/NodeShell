@@ -465,7 +465,6 @@ func (f4SFTPClient) Open(string) (io.ReadCloser, error) {
 }
 func (f4SFTPClient) Create(string) (io.WriteCloser, error) { return nopWriteCloser{}, nil }
 func (f4SFTPClient) Mkdir(string) error                    { return nil }
-func (f4SFTPClient) MkdirAll(string) error                 { return nil }
 func (f4SFTPClient) Remove(string) error                   { return nil }
 func (f4SFTPClient) RemoveDirectory(string) error          { return nil }
 func (f4SFTPClient) Rename(string, string) error           { return nil }

@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/pelletier/go-toml/v2"
+
 	"nodeshell/internal/atomicfile"
 )
 
@@ -250,152 +252,25 @@ func findCodexHeader(text string) int {
 }
 
 // parseCodexBlock extracts command and args from a [mcp_servers.nodeshell]
-// block. Other keys and comments are ignored; missing/malformed command or
-// args yields ok=false.
+// block using standard TOML decoding. Other keys and comments are ignored;
+// missing/malformed command or args yields ok=false.
 func parseCodexBlock(block string) (command string, args []string, ok bool) {
-	offset := 0
-	for offset < len(block) {
-		lineEnd := len(block)
-		if i := strings.IndexByte(block[offset:], '\n'); i >= 0 {
-			lineEnd = offset + i
-		}
-		line := strings.TrimSpace(block[offset:lineEnd])
-		if line != "" && !strings.HasPrefix(line, "#") && !strings.HasPrefix(line, "[") {
-			if eq := strings.IndexByte(line, '='); eq >= 0 {
-				key := strings.TrimSpace(line[:eq])
-				rest := strings.TrimSpace(block[offset+eq+1:])
-				switch key {
-				case "command":
-					if len(rest) == 0 || (rest[0] != '"' && rest[0] != '\'') {
-						return "", nil, false
-					}
-					val, _, okv := parseTOMLString(rest, 0)
-					if !okv {
-						return "", nil, false
-					}
-					command = val
-				case "args":
-					if len(rest) == 0 || rest[0] != '[' {
-						return "", nil, false
-					}
-					vals, okv := parseTOMLArray(rest, 0)
-					if !okv {
-						return "", nil, false
-					}
-					args = vals
-				}
-			}
-		}
-		if lineEnd == len(block) {
-			break
-		}
-		offset = lineEnd + 1
+	var doc struct {
+		MCPServers struct {
+			NodeShell struct {
+				Command string   `toml:"command"`
+				Args    []string `toml:"args"`
+			} `toml:"nodeshell"`
+		} `toml:"mcp_servers"`
 	}
-	if command == "" {
+	if err := toml.Unmarshal([]byte(block), &doc); err != nil {
 		return "", nil, false
 	}
-	return command, args, true
-}
-
-// parseTOMLString parses a TOML basic ("...") or literal ('...') string at
-// s[i:] and returns the value and the index just past the closing quote.
-func parseTOMLString(s string, i int) (value string, next int, ok bool) {
-	if i >= len(s) {
-		return "", 0, false
+	ns := doc.MCPServers.NodeShell
+	if ns.Command == "" {
+		return "", nil, false
 	}
-	switch s[i] {
-	case '\'':
-		end := strings.IndexByte(s[i+1:], '\'')
-		if end < 0 {
-			return "", 0, false
-		}
-		return s[i+1 : i+1+end], i + end + 2, true
-	case '"':
-		var b strings.Builder
-		j := i + 1
-		for j < len(s) {
-			c := s[j]
-			if c == '"' {
-				return b.String(), j + 1, true
-			}
-			if c != '\\' {
-				b.WriteByte(c)
-				j++
-				continue
-			}
-			j++
-			if j >= len(s) {
-				return "", 0, false
-			}
-			switch s[j] {
-			case '\\':
-				b.WriteByte('\\')
-			case '"':
-				b.WriteByte('"')
-			case 'b':
-				b.WriteByte('\b')
-			case 't':
-				b.WriteByte('\t')
-			case 'n':
-				b.WriteByte('\n')
-			case 'f':
-				b.WriteByte('\f')
-			case 'r':
-				b.WriteByte('\r')
-			case 'u', 'U':
-				n := 4
-				if s[j] == 'U' {
-					n = 8
-				}
-				if j+n >= len(s) {
-					return "", 0, false
-				}
-				var r rune
-				if _, err := fmt.Sscanf(s[j+1:j+1+n], "%x", &r); err != nil {
-					return "", 0, false
-				}
-				b.WriteRune(r)
-				j += n
-			default:
-				return "", 0, false
-			}
-			j++
-		}
-		return "", 0, false
-	}
-	return "", 0, false
-}
-
-// parseTOMLArray parses a TOML array of strings starting at s[i:] (the '['),
-// consuming whitespace, newlines, commas and comments until the closing ']'.
-func parseTOMLArray(s string, i int) ([]string, bool) {
-	if i >= len(s) || s[i] != '[' {
-		return nil, false
-	}
-	var out []string
-	i++
-	for i < len(s) {
-		switch c := s[i]; {
-		case c == ']':
-			return out, true
-		case c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			i++
-		case c == '#':
-			if nl := strings.IndexByte(s[i:], '\n'); nl >= 0 {
-				i += nl + 1
-			} else {
-				return nil, false
-			}
-		default:
-			val, next, ok := parseTOMLString(s, i)
-			if !ok {
-				return nil, false
-			}
-			out = append(out, val)
-			i = next
-		}
-	}
-	return nil, false
+	return ns.Command, ns.Args, true
 }
 
 // tomlQuote renders s as a TOML basic string, escaping backslashes, quotes

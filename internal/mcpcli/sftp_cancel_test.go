@@ -189,12 +189,13 @@ func TestSftpToolsCancelUnblocksInFlight(t *testing.T) {
 		callDone := make(chan struct{})
 		var callErr error
 		args := tc.args(sid)
+		prevStarted := block.started()
 		go func() {
 			defer close(callDone)
 			_, callErr = rt.Call(ctx, tc.tool, args)
 		}()
 		deadline := time.Now().Add(5 * time.Second)
-		for block.started() == 0 {
+		for block.started() == prevStarted {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: operation never started", tc.name)
 			}
@@ -232,10 +233,11 @@ func TestGuestSftpCancelDoesNotDisposeGUIHandle(t *testing.T) {
 		name string
 		tool string
 		args map[string]any
+		opts CallOpts
 	}{
-		{"sftp_list", "sftp_list", map[string]any{"sessionId": "gui-1", "path": "apache2", "chdir": false}},
-		{"sftp_read", "sftp_read", map[string]any{"sessionId": "gui-1", "path": "syslog"}},
-		{"sftp_write", "sftp_write", map[string]any{"sessionId": "gui-1", "path": "out.txt", "content": "x"}},
+		{"sftp_list", "sftp_list", map[string]any{"sessionId": "gui-1", "path": "apache2"}, CallOpts{NoChdir: true}},
+		{"sftp_read", "sftp_read", map[string]any{"sessionId": "gui-1", "path": "syslog"}, CallOpts{}},
+		{"sftp_write", "sftp_write", map[string]any{"sessionId": "gui-1", "path": "out.txt", "content": "x"}, CallOpts{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -255,7 +257,7 @@ func TestGuestSftpCancelDoesNotDisposeGUIHandle(t *testing.T) {
 			var callErr error
 			go func() {
 				defer close(callDone)
-				_, callErr = rt.Call(ctx, tc.tool, tc.args)
+				_, callErr = rt.CallWith(ctx, tc.tool, tc.args, tc.opts)
 			}()
 			deadline := time.Now().Add(5 * time.Second)
 			for block.started() == 0 {

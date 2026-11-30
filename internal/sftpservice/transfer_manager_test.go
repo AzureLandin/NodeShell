@@ -517,3 +517,154 @@ func (m *mockReader) Read(p []byte) (int, error) {
 	m.data = m.data[n:]
 	return n, nil
 }
+
+func TestTransferManagerConcurrentEnqueueAndDispose(t *testing.T) {
+	home := t.TempDir()
+	fileA := filepath.Join(home, "fileA.txt")
+	_ = os.WriteFile(fileA, []byte("content"), 0600)
+
+	for iter := 0; iter < 15; iter++ {
+		tm := NewTransferManager(TransferManagerDeps{
+			Home: home,
+			Runner: func(ctx context.Context, task *Task, onProgress func(transferred, total int64, finalizing bool)) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(2 * time.Millisecond):
+					return nil
+				}
+			},
+		})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_, _ = tm.EnqueueUpload("s1", "Session 1", "/remote", []string{fileA})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			tm.Dispose()
+		}()
+		wg.Wait()
+	}
+}
+
+func TestTransferManagerDisposeSession(t *testing.T) {
+	home := t.TempDir()
+	fileA := filepath.Join(home, "fileA.txt")
+	fileB := filepath.Join(home, "fileB.txt")
+	_ = os.WriteFile(fileA, []byte("content"), 0600)
+	_ = os.WriteFile(fileB, []byte("content"), 0600)
+
+	s1Started := make(chan struct{})
+	s2Started := make(chan struct{})
+	s2Release := make(chan struct{})
+	tm := NewTransferManager(TransferManagerDeps{
+		Home: home,
+		Runner: func(ctx context.Context, task *Task, onProgress func(transferred, total int64, finalizing bool)) error {
+			if task.sessionID == "s1" {
+				close(s1Started)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			close(s2Started)
+			<-s2Release
+			return nil
+		},
+	})
+	defer tm.Dispose()
+
+	s1IDs, err := tm.EnqueueUpload("s1", "Session 1", "/remote", []string{fileA, fileB})
+	if err != nil || len(s1IDs) != 2 {
+		t.Fatalf("EnqueueUpload s1 = %v, %v", s1IDs, err)
+	}
+	s2IDs, err := tm.EnqueueUpload("s2", "Session 2", "/remote", []string{fileA})
+	if err != nil || len(s2IDs) != 1 {
+		t.Fatalf("EnqueueUpload s2 = %v, %v", s2IDs, err)
+	}
+
+	<-s1Started
+	<-s2Started
+
+	tm.DisposeSession("s1")
+
+	// Wait for s1 running task to transition to cancelled.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var s1Active, s1Cancelled int
+		for _, dto := range tm.GetTasks() {
+			if dto.SessionID == "s1" {
+				if dto.State == StateCancelled {
+					s1Cancelled++
+				} else {
+					s1Active++
+				}
+			}
+		}
+		if s1Cancelled == 2 && s1Active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("s1 tasks not all cancelled after DisposeSession: %+v", tm.GetTasks())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// s2 must remain running until released, then succeed.
+	close(s2Release)
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		var s2State TransferState
+		for _, dto := range tm.GetTasks() {
+			if dto.TaskID == s2IDs[0] {
+				s2State = dto.State
+			}
+		}
+		if s2State == StateSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("s2 task state = %s, want succeeded", s2State)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTransferManagerPrunesCompletedHistory(t *testing.T) {
+	home := t.TempDir()
+	fileA := filepath.Join(home, "fileA.txt")
+	_ = os.WriteFile(fileA, []byte("content"), 0600)
+
+	tm := NewTransferManager(TransferManagerDeps{
+		Home: home,
+		Runner: func(ctx context.Context, task *Task, onProgress func(transferred, total int64, finalizing bool)) error {
+			return nil
+		},
+	})
+	defer tm.Dispose()
+
+	const total = maxCompletedTaskHistory + 25
+	for i := 0; i < total; i++ {
+		if _, err := tm.EnqueueUpload("s1", "Session 1", "/remote", []string{fileA}); err != nil {
+			t.Fatalf("EnqueueUpload %d: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tm.mu.RLock()
+		active := tm.runningGlobal + len(tm.queue)
+		count := len(tm.tasks)
+		tm.mu.RUnlock()
+		if active == 0 && count <= maxCompletedTaskHistory {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected active=0 and tasks<=%d, got active=%d tasks=%d", maxCompletedTaskHistory, active, count)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

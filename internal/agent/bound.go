@@ -50,12 +50,10 @@ func (b *BoundCaller) Call(ctx context.Context, sessionID, title, name string, a
 	delete(next, "sessionId")
 	delete(next, "localPath")
 	next["sessionId"] = sessionID
-	if mcpName == "sftp_list" {
-		next["chdir"] = false
-	}
 	return b.MCP.CallWith(ctx, mcpName, next, mcpcli.CallOpts{
-		Source: permission.SourceAgent,
-		Title:  title,
+		Source:  permission.SourceAgent,
+		Title:   title,
+		NoChdir: mcpName == "sftp_list",
 	})
 }
 

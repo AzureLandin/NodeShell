@@ -11,6 +11,7 @@ import (
 
 	"nodeshell/internal/apperror"
 	"nodeshell/internal/hosts"
+	"nodeshell/internal/permission"
 	"nodeshell/internal/sessions"
 	"nodeshell/internal/sftpservice"
 )
@@ -924,4 +925,68 @@ func TestGuestSessionsRefuseAfterDisposeAll(t *testing.T) {
 	rt.DisposeAll()
 	_, err := rt.RunCommand(context.Background(), "gui-1", "uptime", 0)
 	assertErrorCode(t, err, apperror.SessionNotFound)
+}
+
+func TestGuestSessionsNilHostsReturnsCodedError(t *testing.T) {
+	rt := New(Deps{GuestSessions: true})
+	if _, err := rt.ListHosts(); err == nil {
+		t.Fatal("ListHosts with nil Hosts must fail")
+	} else {
+		assertErrorCode(t, err, apperror.Unknown)
+	}
+	if _, err := rt.ConnectHost(context.Background(), "h1", sessions.ConnectOptions{}); err == nil {
+		t.Fatal("ConnectHost with nil Hosts must fail")
+	} else {
+		assertErrorCode(t, err, apperror.Unknown)
+	}
+}
+
+type blockingPermGate struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g blockingPermGate) Ask(_ context.Context, _ permission.Request) (permission.Decision, error) {
+	close(g.entered)
+	<-g.release
+	return permission.DecisionAllowOnce, nil
+}
+
+func TestAuthorizeProtectsSessionFromIdleReap(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	gate := blockingPermGate{entered: make(chan struct{}), release: make(chan struct{})}
+	auth := permission.NewService(permission.ServiceDeps{Gate: gate})
+	m := newFakeManager()
+	m.execOut = "ok"
+	rt := New(Deps{
+		Hosts:       newFakeHostStore(testHost("h1", "lab")),
+		Manager:     m,
+		SFTP:        &fakeSFTP{},
+		MaxSessions: 2,
+		IdleTimeout: 5 * time.Minute,
+		Clock:       func() time.Time { return now },
+		Auth:        auth,
+	})
+	sid := connectOK(t, rt, "h1")
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := rt.Call(context.Background(), "run_command", map[string]any{
+			"sessionId": sid, "command": "id",
+		})
+		errCh <- err
+	}()
+	<-gate.entered
+
+	// Advance clock well past IdleTimeout; Reap must not close the session while
+	// blocked in authorize().
+	reaped := rt.Reap(now.Add(10 * time.Minute))
+	if len(reaped) != 0 {
+		close(gate.release)
+		t.Fatalf("session reaped while blocked in authorize: %v", reaped)
+	}
+	close(gate.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("Call after authorize: %v", err)
+	}
 }

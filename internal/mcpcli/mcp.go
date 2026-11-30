@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"nodeshell/internal/configdir"
@@ -142,6 +143,18 @@ func RunMCP(ctx context.Context, in io.Reader, out io.Writer, errOut io.Writer) 
 	rt.SetManager(m)
 	rt.SetSFTP(sftpservice.New(sftpservice.Deps{Opener: m, Home: home}))
 	rt.StartReaper(0)
-	defer shutdownMCP(rt, m)
+
+	var shutdownOnce sync.Once
+	doShutdown := func() {
+		shutdownOnce.Do(func() {
+			shutdownMCP(rt, m)
+		})
+	}
+	stopWatch := context.AfterFunc(ctx, doShutdown)
+	defer func() {
+		stopWatch()
+		doShutdown()
+	}()
+
 	return NewServer(rt, out, errOut).Serve(ctx, in)
 }

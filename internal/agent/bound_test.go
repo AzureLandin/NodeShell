@@ -95,8 +95,8 @@ func TestBoundCallerSftpListDisablesChdir(t *testing.T) {
 	if mcp.name != "sftp_list" {
 		t.Fatalf("mcp tool = %q", mcp.name)
 	}
-	if chdir, _ := mcp.args["chdir"].(bool); chdir {
-		t.Fatalf("chdir = %v, want false so the GUI SFTP cwd is not moved", mcp.args["chdir"])
+	if !mcp.opts.NoChdir {
+		t.Fatalf("NoChdir = %v, want true so the GUI SFTP cwd is not moved", mcp.opts.NoChdir)
 	}
 	if mcp.args["sessionId"] != "s1" || mcp.args["path"] != "/var/log" {
 		t.Fatalf("args = %+v", mcp.args)

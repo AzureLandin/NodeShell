@@ -738,20 +738,71 @@ func TestRunDisposesSessions(t *testing.T) {
 		MaxSessions: 2,
 		IdleTimeout: time.Minute,
 	}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(context.Background(), deps, inR, outW, io.Discard)
+		_ = outW.Close()
+	}()
 	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connect_host","arguments":{"hostId":"h1"}}}` + "\n"
-	var out bytes.Buffer
-	if err := Run(context.Background(), deps, strings.NewReader(input), &out, io.Discard); err != nil {
-		t.Fatalf("Run: %v", err)
+	if _, err := io.WriteString(inW, input); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	line, err := bufio.NewReader(outR).ReadString('\n')
+	_ = inW.Close()
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if runErr := <-errCh; runErr != nil {
+		t.Fatalf("Run: %v", runErr)
 	}
 	var conn struct {
 		SessionID string `json:"sessionId"`
 	}
-	text := toolText(t, resultOf(t, decodeLines(t, out.String())[0]))
+	text := toolText(t, resultOf(t, decodeLines(t, line)[0]))
 	if err := json.Unmarshal([]byte(text), &conn); err != nil || conn.SessionID == "" {
 		t.Fatalf("connect result = %q, err %v", text, err)
 	}
 	closed, _, _ := m.snapshot()
 	if len(closed) != 1 || closed[0] != conn.SessionID {
 		t.Fatalf("sessions after Run = %v, want [%s] disposed", closed, conn.SessionID)
+	}
+}
+
+func TestServeOversizedLineDuringBusyCallPreservesError(t *testing.T) {
+	m := newFakeManager()
+	m.execStart = make(chan struct{}, 1)
+	m.execBlock = make(chan struct{})
+	defer close(m.execBlock)
+
+	rt := newTestRuntime(2, time.Minute, m, &fakeSFTP{}, nil)
+	sid := connectOK(t, rt, "h1")
+
+	inR, inW := io.Pipe()
+	var out, errOut syncBuffer
+	s := NewServer(rt, &out, &errOut)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- s.Serve(context.Background(), inR) }()
+
+	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"` + sid + `","command":"sleep 10"}}}` + "\n"
+	if _, err := io.WriteString(inW, req); err != nil {
+		t.Fatalf("write call: %v", err)
+	}
+	<-m.execStart
+
+	// Send an oversized second line while run_command is in flight.
+	if _, err := io.WriteString(inW, strings.Repeat("x", MaxRequestBytes+1)+"\n"); err != nil {
+		t.Fatalf("write oversized: %v", err)
+	}
+	_ = inW.Close()
+
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, ErrRequestTooLarge) {
+			t.Fatalf("Serve error = %v, want ErrRequestTooLarge", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after oversized line")
 	}
 }

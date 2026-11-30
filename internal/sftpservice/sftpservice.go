@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pkg/sftp"
 
 	"nodeshell/internal/apperror"
 	"nodeshell/internal/atomicfile"
@@ -126,13 +128,15 @@ func New(d Deps) *Service {
 
 // Session is one session's SFTP handle: a lazily-created, reused client plus
 // the pinned current working directory. ensure() is the lazy-once seam; the
-// client is replaced only by Dispose.
+// client is replaced only by Dispose, Interrupt, or broken-client recovery.
 type Session struct {
 	sessionID string
 	opener    SFTPOpener
 	mu        sync.Mutex
 	client    sshclient.SFTPClient
 	cwd       string
+	opening   chan struct{}
+	disposed  bool
 }
 
 // session returns (creating if needed) the handle for a session id.
@@ -150,33 +154,129 @@ func (s *Service) session(id string) (*Session, error) {
 	return ss, nil
 }
 
+// dropIfUnused removes an empty never-opened Session from s.sessions so calls
+// with invalid or closed session IDs do not leak map entries.
+func (s *Service) dropIfUnused(id string, ss *Session) {
+	ss.mu.Lock()
+	unused := ss.client == nil && ss.cwd == "" && ss.opening == nil
+	ss.mu.Unlock()
+	if !unused {
+		return
+	}
+	s.mu.Lock()
+	if s.sessions[id] == ss {
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+}
+
+// ensureSession resolves the session handle and ensures an active SFTP client.
+// If ensure fails on a fresh never-opened handle, the ghost entry is removed.
+func (s *Service) ensureSession(id string) (*Session, sshclient.SFTPClient, string, error) {
+	ss, err := s.session(id)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	client, cwd, err := ss.ensure()
+	if err != nil {
+		s.dropIfUnused(id, ss)
+		return nil, nil, "", err
+	}
+	return ss, client, cwd, nil
+}
+
 // ensure lazily opens the SFTP client once and pins the initial cwd to the
 // realpath of "." (mirrors the Electron ensure). Concurrent callers share
-// the first client; a failed open is retried on the next call. After
-// Interrupt the client is gone but cwd stays: a reopen must not RealPath(".")
-// or the GUI panel would jump back to remote home.
+// the first open via singleflight (ss.opening); ss.mu is never held across
+// NewSFTPClient or RealPath so Dispose/Interrupt/DisposeAll never deadlock.
 func (ss *Session) ensure() (sshclient.SFTPClient, string, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	if ss.client != nil {
-		return ss.client, ss.cwd, nil
-	}
-	client, err := ss.opener.NewSFTPClient(ss.sessionID)
-	if err != nil {
-		return nil, "", err
-	}
-	if ss.cwd != "" {
+	for {
+		ss.mu.Lock()
+		if ss.disposed {
+			ss.mu.Unlock()
+			return nil, "", errf(apperror.SessionNotFound, "Session not found")
+		}
+		if ss.client != nil {
+			c, cwd := ss.client, ss.cwd
+			ss.mu.Unlock()
+			return c, cwd, nil
+		}
+		if ch := ss.opening; ch != nil {
+			ss.mu.Unlock()
+			<-ch
+			continue
+		}
+		ch := make(chan struct{})
+		ss.opening = ch
+		needCwd := ss.cwd == ""
+		ss.mu.Unlock()
+
+		client, err := ss.opener.NewSFTPClient(ss.sessionID)
+		var cwd string
+		if err == nil && needCwd {
+			var rpErr error
+			cwd, rpErr = client.RealPath(".")
+			if rpErr != nil {
+				_ = client.Close()
+				client = nil
+				err = errf(apperror.Unknown, "Failed to resolve remote home directory")
+			}
+		}
+
+		ss.mu.Lock()
+		ss.opening = nil
+		close(ch)
+		if err != nil {
+			ss.mu.Unlock()
+			return nil, "", err
+		}
+		if ss.disposed {
+			ss.mu.Unlock()
+			_ = client.Close()
+			return nil, "", errf(apperror.SessionNotFound, "Session not found")
+		}
 		ss.client = client
-		return client, ss.cwd, nil
+		if ss.cwd == "" {
+			ss.cwd = cwd
+		}
+		resCwd := ss.cwd
+		ss.mu.Unlock()
+		return client, resCwd, nil
 	}
-	cwd, err := client.RealPath(".")
-	if err != nil {
-		_ = client.Close()
-		return nil, "", errf(apperror.Unknown, "Failed to resolve remote home directory")
+}
+
+func isBrokenClientError(err error) bool {
+	return errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+// invalidateIfBroken clears ss.client (preserving ss.cwd) when err indicates
+// the underlying SFTP transport died, so the next operation transparently
+// reopens a fresh client.
+func (ss *Session) invalidateIfBroken(client sshclient.SFTPClient, err error) {
+	if client == nil || !isBrokenClientError(err) {
+		return
 	}
-	ss.client = client
-	ss.cwd = cwd
-	return client, cwd, nil
+	ss.mu.Lock()
+	var toClose sshclient.SFTPClient
+	if ss.client == client {
+		toClose = client
+		ss.client = nil
+	}
+	ss.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (ss *Session) mapErr(client sshclient.SFTPClient, err error) error {
+	if err == nil {
+		return nil
+	}
+	ss.invalidateIfBroken(client, err)
+	return mapRemoteErr(err)
 }
 
 // setCwd updates the pinned cwd after a successful chdir.
@@ -198,6 +298,7 @@ func (s *Service) Dispose(sessionID string) {
 		return
 	}
 	ss.mu.Lock()
+	ss.disposed = true
 	c := ss.client
 	ss.client = nil
 	ss.mu.Unlock()
@@ -238,6 +339,7 @@ func (s *Service) DisposeAll() {
 	s.mu.Unlock()
 	for _, ss := range all {
 		ss.mu.Lock()
+		ss.disposed = true
 		c := ss.client
 		ss.client = nil
 		ss.mu.Unlock()
@@ -277,6 +379,18 @@ func JoinRemote(cwd, name string) string {
 	return "/" + strings.Join(stack, "/")
 }
 
+// ResolveRemotePath normalises remotePath into an absolute POSIX path using
+// the session's current working directory when remotePath is relative.
+func (s *Service) ResolveRemotePath(sessionID, remotePath string) string {
+	if strings.HasPrefix(remotePath, "/") {
+		return path.Clean(remotePath)
+	}
+	if cwd, err := s.Cwd(sessionID); err == nil && cwd != "" {
+		return JoinRemote(cwd, remotePath)
+	}
+	return path.Clean("/" + remotePath)
+}
+
 // withinRoot reports whether p equals root or is a descendant of root
 // (POSIX). Both are canonical: absolute, "/"-separated, no trailing slash.
 func withinRoot(p, root string) bool {
@@ -294,11 +408,7 @@ func withinRoot(p, root string) bool {
 // symlinks are followed (matches the Electron listing), and a symlink whose
 // target cannot be stat'ed surfaces as a plain file entry.
 func (s *Service) List(sessionID, remotePath string) ([]Entry, error) {
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return nil, err
-	}
-	client, cwd, err := ss.ensure()
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -310,13 +420,13 @@ func (s *Service) List(sessionID, remotePath string) ([]Entry, error) {
 	if remotePath != "" {
 		r, err := client.RealPath(target)
 		if err != nil {
-			return nil, mapRemoteErr(err)
+			return nil, ss.mapErr(client, err)
 		}
 		resolved = r
 	}
 	listed, err := client.ReadDir(resolved)
 	if err != nil {
-		return nil, mapRemoteErr(err)
+		return nil, ss.mapErr(client, err)
 	}
 
 	entries := make([]Entry, 0, len(listed))
@@ -352,11 +462,7 @@ func (s *Service) List(sessionID, remotePath string) ([]Entry, error) {
 
 // Cwd returns the session's current remote directory.
 func (s *Service) Cwd(sessionID string) (string, error) {
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return "", err
-	}
-	_, cwd, err := ss.ensure()
+	_, _, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return "", err
 	}
@@ -366,22 +472,18 @@ func (s *Service) Cwd(sessionID string) (string, error) {
 // Chdir resolves remotePath against the current directory, requires it to be
 // a directory, and returns the new cwd.
 func (s *Service) Chdir(sessionID, remotePath string) (string, error) {
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return "", err
-	}
-	client, cwd, err := ss.ensure()
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return "", err
 	}
 	next := JoinRemote(cwd, remotePath)
 	resolved, err := client.RealPath(next)
 	if err != nil {
-		return "", mapRemoteErr(err)
+		return "", ss.mapErr(client, err)
 	}
 	fi, err := client.Stat(resolved)
 	if err != nil {
-		return "", mapRemoteErr(err)
+		return "", ss.mapErr(client, err)
 	}
 	if !isDir(fi) {
 		return "", errf(apperror.Unknown, "Not a directory")
@@ -392,41 +494,33 @@ func (s *Service) Chdir(sessionID, remotePath string) (string, error) {
 
 // Mkdir creates one directory under the session's current remote directory.
 func (s *Service) Mkdir(sessionID, name string) error {
-	ss, err := s.session(sessionID)
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return err
 	}
-	client, cwd, err := ss.ensure()
+	target, err := resolveMutable(ss, client, JoinRemote(cwd, name))
 	if err != nil {
 		return err
 	}
-	target, err := resolveMutable(client, JoinRemote(cwd, name))
-	if err != nil {
-		return err
-	}
-	return mapRemoteErr(client.Mkdir(target))
+	return ss.mapErr(client, client.Mkdir(target))
 }
 
 // Rename moves fromName to toName under the session's current remote
 // directory.
 func (s *Service) Rename(sessionID, fromName, toName string) error {
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return err
-	}
-	client, cwd, err := ss.ensure()
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return err
 	}
 	from, err := client.RealPath(JoinRemote(cwd, fromName))
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
-	to, err := resolveMutable(client, JoinRemote(cwd, toName))
+	to, err := resolveMutable(ss, client, JoinRemote(cwd, toName))
 	if err != nil {
 		return err
 	}
-	return mapRemoteErr(client.Rename(from, to))
+	return ss.mapErr(client, client.Rename(from, to))
 }
 
 // Remove deletes the remote path recursively. The target must resolve inside
@@ -436,11 +530,7 @@ func (s *Service) Rename(sessionID, fromName, toName string) error {
 // cwd. Symlinks are unlinked, never followed — a symlink to a directory can
 // never cause recursion outside the explicit target subtree.
 func (s *Service) Remove(sessionID, remotePath string) error {
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return err
-	}
-	client, cwd, err := ss.ensure()
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return err
 	}
@@ -457,21 +547,21 @@ func (s *Service) Remove(sessionID, remotePath string) error {
 	}
 	fi, err := client.Lstat(target)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if isLink(fi) {
 		// The symlink itself is unlinked; its target is never touched.
-		return mapRemoteErr(client.Remove(target))
+		return ss.mapErr(client, client.Remove(target))
 	}
 	// The recursion root is the symlink-resolved cwd, so a target whose
 	// realpath lands on cwd (via any alias) is refused, never recursed.
 	root, err := client.RealPath(cwd)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	resolved, err := client.RealPath(target)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if resolved == root || resolved == "/" {
 		return errf(apperror.Unknown, "Refusing to remove the remote root or current directory")
@@ -479,23 +569,28 @@ func (s *Service) Remove(sessionID, remotePath string) error {
 	if !withinRoot(resolved, root) {
 		return errf(apperror.Unknown, "Refusing to remove a path outside the current directory")
 	}
-	return s.removePath(client, resolved, root)
+	return s.removePath(ss, client, resolved, root, 0)
 }
+
+const maxRemoveDepth = 64
 
 // removePath recursively deletes resolved (a directory or file) while never
 // leaving the root subtree. Every child is re-verified lexically; a symlink
 // is unlinked without following.
-func (s *Service) removePath(client sshclient.SFTPClient, resolved, root string) error {
+func (s *Service) removePath(ss *Session, client sshclient.SFTPClient, resolved, root string, depth int) error {
+	if depth > maxRemoveDepth {
+		return errf(apperror.Unknown, "Remote directory tree is too deep")
+	}
 	fi, err := client.Lstat(resolved)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if isLink(fi) || !isDir(fi) {
-		return mapRemoteErr(client.Remove(resolved))
+		return ss.mapErr(client, client.Remove(resolved))
 	}
 	listed, err := client.ReadDir(resolved)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	for _, e := range listed {
 		name := e.Name()
@@ -506,11 +601,11 @@ func (s *Service) removePath(client sshclient.SFTPClient, resolved, root string)
 		if !withinRoot(child, root) {
 			return errf(apperror.Unknown, "Refusing to remove a path outside the target subtree")
 		}
-		if err := s.removePath(client, child, root); err != nil {
+		if err := s.removePath(ss, client, child, root, depth+1); err != nil {
 			return err
 		}
 	}
-	return mapRemoteErr(client.RemoveDirectory(resolved))
+	return ss.mapErr(client, client.RemoveDirectory(resolved))
 }
 
 // Upload streams one local file into the session's current remote directory
@@ -530,77 +625,135 @@ func (s *Service) Upload(sessionID, localPath string) error {
 // rename semantics, matching the Electron createWriteStream overwrite
 // behaviour).
 func (s *Service) UploadAs(sessionID, localPath, name string) error {
-	ss, err := s.session(sessionID)
+	plan, err := s.prepareUpload(context.Background(), sessionID, "", name, localPath, false)
 	if err != nil {
 		return err
 	}
-	client, cwd, err := ss.ensure()
-	if err != nil {
+	t := newTransfer(s.sink, sessionID, "up", plan.name, plan.total)
+	t.start()
+	if err := s.executeUpload(context.Background(), plan, t.add, nil); err != nil {
+		t.fail()
 		return err
 	}
-	if name == "" {
-		name = path.Base(strings.ReplaceAll(localPath, "\\", "/"))
-	}
-	if name == "" || name == "/" {
-		return errf(apperror.Unknown, "Upload name is invalid")
-	}
-	safe, err := localpathguard.ResolveExisting(localPath, s.home)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(safe)
-	if err != nil {
-		return errf(apperror.Unknown, "Failed to inspect the local file")
-	}
-	if !info.Mode().IsRegular() {
-		return errf(apperror.Unknown, "Upload source is not a regular file")
-	}
-	target, err := resolveMutable(client, JoinRemote(cwd, name))
-	if err != nil {
-		return err
-	}
-	local, err := os.Open(safe)
-	if err != nil {
-		return errf(apperror.Unknown, "Failed to open the local file")
-	}
-	defer local.Close()
-	total := info.Size()
-
-	tmpName := path.Join(path.Dir(target), ".nodeshell-upload-"+s.uuid())
-	transfer := newTransfer(s.sink, sessionID, "up", name, total)
-	transfer.start()
-	if err := s.uploadFile(client, local, tmpName, target, transfer); err != nil {
-		transfer.fail()
-		return err
-	}
-	transfer.finish()
+	t.finish()
 	return nil
 }
 
-// uploadFile streams local into a remote temp file and commits it over
-// target; any failure removes the temp so a partial file never overwrites
-// the complete target.
-func (s *Service) uploadFile(client sshclient.SFTPClient, local *os.File, tmpName, target string, transfer *transfer) error {
-	remote, err := client.Create(tmpName)
+type uploadPlan struct {
+	ss      *Session
+	client  sshclient.SFTPClient
+	local   *os.File
+	name    string
+	target  string
+	tmpName string
+	total   int64
+}
+
+func (s *Service) prepareUpload(ctx context.Context, sessionID, remoteDir, remoteName, localPath string, useResolvedBase bool) (*uploadPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !useResolvedBase && remoteName == "" {
+		remoteName = path.Base(strings.ReplaceAll(localPath, "\\", "/"))
+	}
+	if !useResolvedBase && (remoteName == "" || remoteName == "/") {
+		return nil, errf(apperror.Unknown, "Upload name is invalid")
+	}
+	safe, err := localpathguard.ResolveExisting(localPath, s.home)
 	if err != nil {
-		return mapRemoteErr(err)
+		return nil, err
+	}
+	info, err := os.Stat(safe)
+	if err != nil {
+		return nil, errf(apperror.Unknown, "Failed to inspect the local file")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errf(apperror.Unknown, "Upload source is not a regular file")
+	}
+	if useResolvedBase {
+		remoteName = filepath.Base(safe)
+		if remoteName == "" || remoteName == "/" {
+			return nil, errf(apperror.Unknown, "Upload name is invalid")
+		}
+	}
+	ss, client, cwd, err := s.ensureSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if remoteDir == "" {
+		remoteDir = cwd
+	}
+	target, err := resolveMutable(ss, client, JoinRemote(remoteDir, remoteName))
+	if err != nil {
+		return nil, err
+	}
+	local, err := os.Open(safe)
+	if err != nil {
+		return nil, errf(apperror.Unknown, "Failed to open the local file")
+	}
+	return &uploadPlan{
+		ss:      ss,
+		client:  client,
+		local:   local,
+		name:    remoteName,
+		target:  target,
+		tmpName: path.Join(path.Dir(target), ".nodeshell-upload-"+s.uuid()),
+		total:   info.Size(),
+	}, nil
+}
+
+func (s *Service) executeUpload(ctx context.Context, plan *uploadPlan, onRead func(int), onFinalizing func()) error {
+	defer plan.local.Close()
+	if err := s.streamUpload(ctx, plan, onRead); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = plan.client.Remove(plan.tmpName)
+		return err
+	}
+	if onFinalizing != nil {
+		onFinalizing()
+	}
+	if err := s.commitUpload(plan.ss, plan.client, plan.tmpName, plan.target); err != nil {
+		_ = plan.client.Remove(plan.tmpName)
+		return err
+	}
+	return nil
+}
+
+// streamUpload streams plan.local into a remote temp file; any failure closes
+// and removes the temp so a partial file never reaches commitUpload.
+func (s *Service) streamUpload(ctx context.Context, plan *uploadPlan, onRead func(int)) error {
+	remote, err := plan.client.Create(plan.tmpName)
+	if err != nil {
+		return plan.ss.mapErr(plan.client, err)
 	}
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = remote.Close()
-			_ = client.Remove(tmpName)
+			_ = plan.client.Remove(plan.tmpName)
 		}
 	}()
-	pr := &progressReader{r: local, onRead: transfer.add}
-	if _, err := io.Copy(remote, pr); err != nil {
-		return mapRemoteErr(err)
+	stop := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	defer stop()
+
+	cr := &contextProgressReader{ctx: ctx, r: plan.local, onRead: onRead}
+	if _, err := io.Copy(remote, cr); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return plan.ss.mapErr(plan.client, err)
+	}
+	stop()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := remote.Close(); err != nil {
-		return mapRemoteErr(err)
-	}
-	if err := s.commitUpload(client, tmpName, target); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return plan.ss.mapErr(plan.client, err)
 	}
 	cleanup = false
 	return nil
@@ -622,7 +775,7 @@ func (s *Service) uploadFile(client sshclient.SFTPClient, local *os.File, tmpNam
 // be inspected. A failed permission chmod aborts before any rename: the old
 // target is untouched and the temp is removed by the caller's cleanup. Every
 // error passes through mapRemoteErr so no path text crosses the boundary.
-func (s *Service) commitUpload(client sshclient.SFTPClient, tmpName, target string) error {
+func (s *Service) commitUpload(ss *Session, client sshclient.SFTPClient, tmpName, target string) error {
 	fi, err := client.Lstat(target)
 	switch {
 	case err == nil:
@@ -631,28 +784,28 @@ func (s *Service) commitUpload(client sshclient.SFTPClient, tmpName, target stri
 		}
 	case errors.Is(err, os.ErrNotExist):
 		if err := client.Rename(tmpName, target); err != nil {
-			return mapRemoteErr(err)
+			return ss.mapErr(client, err)
 		}
 		return nil
 	default:
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if err := client.Chmod(tmpName, fi.Mode().Perm()); err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if _, ok := client.HasExtension("posix-rename@openssh.com"); ok {
 		if err := client.PosixRename(tmpName, target); err != nil {
-			return mapRemoteErr(err)
+			return ss.mapErr(client, err)
 		}
 		return nil
 	}
 	backup := path.Join(path.Dir(target), ".nodeshell-backup-"+s.uuid())
 	if err := client.Rename(target, backup); err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if err := client.Rename(tmpName, target); err != nil {
 		_ = client.Rename(backup, target) // best-effort restore
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	_ = client.Remove(backup)
 	return nil
@@ -677,21 +830,17 @@ func (s *Service) ReadText(sessionID, remotePath string, maxBytes int64) (string
 	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
 		return "", "", errf(apperror.Unknown, "Text size limit is invalid")
 	}
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return "", "", err
-	}
-	client, cwd, err := ss.ensure()
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return "", "", err
 	}
 	resolved, err := client.RealPath(JoinRemote(cwd, remotePath))
 	if err != nil {
-		return "", "", mapRemoteErr(err)
+		return "", "", ss.mapErr(client, err)
 	}
 	fi, err := client.Stat(resolved)
 	if err != nil {
-		return "", "", mapRemoteErr(err)
+		return "", "", ss.mapErr(client, err)
 	}
 	if isDir(fi) {
 		return "", "", errf(apperror.Unknown, "Path is a directory")
@@ -701,13 +850,13 @@ func (s *Service) ReadText(sessionID, remotePath string, maxBytes int64) (string
 	}
 	file, err := client.Open(resolved)
 	if err != nil {
-		return "", "", mapRemoteErr(err)
+		return "", "", ss.mapErr(client, err)
 	}
 	defer file.Close()
 	var buf bytes.Buffer
 	written, err := io.CopyN(&buf, file, maxBytes+1)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", "", mapRemoteErr(err)
+		return "", "", ss.mapErr(client, err)
 	}
 	if written > maxBytes {
 		return "", "", errf(apperror.Unknown, "File is too large")
@@ -731,20 +880,16 @@ func (s *Service) WriteText(sessionID, remotePath, content string, maxBytes int6
 	if int64(len(content)) > maxBytes {
 		return "", errf(apperror.Unknown, "Content is too large")
 	}
-	ss, err := s.session(sessionID)
+	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
 		return "", err
 	}
-	client, cwd, err := ss.ensure()
-	if err != nil {
-		return "", err
-	}
-	target, err := resolveMutable(client, JoinRemote(cwd, remotePath))
+	target, err := resolveMutable(ss, client, JoinRemote(cwd, remotePath))
 	if err != nil {
 		return "", err
 	}
 	tmpName := path.Join(path.Dir(target), ".nodeshell-write-"+s.uuid())
-	if err := s.writeTempAndCommit(client, tmpName, target, []byte(content)); err != nil {
+	if err := s.writeTempAndCommit(ss, client, tmpName, target, []byte(content)); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -753,10 +898,10 @@ func (s *Service) WriteText(sessionID, remotePath, content string, maxBytes int6
 // writeTempAndCommit creates a remote temp, writes data, closes it and commits
 // it over target via commitUpload; any failure removes the temp so a partial
 // write never replaces the complete target.
-func (s *Service) writeTempAndCommit(client sshclient.SFTPClient, tmpName, target string, data []byte) error {
+func (s *Service) writeTempAndCommit(ss *Session, client sshclient.SFTPClient, tmpName, target string, data []byte) error {
 	remote, err := client.Create(tmpName)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	cleanup := true
 	defer func() {
@@ -767,15 +912,15 @@ func (s *Service) writeTempAndCommit(client sshclient.SFTPClient, tmpName, targe
 	}()
 	n, err := remote.Write(data)
 	if err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
 	if n != len(data) {
 		return errf(apperror.Unknown, "Failed to write the remote file")
 	}
 	if err := remote.Close(); err != nil {
-		return mapRemoteErr(err)
+		return ss.mapErr(client, err)
 	}
-	if err := s.commitUpload(client, tmpName, target); err != nil {
+	if err := s.commitUpload(ss, client, tmpName, target); err != nil {
 		return err
 	}
 	cleanup = false
@@ -825,74 +970,105 @@ func (s *Service) UploadPaths(sessionID string, localPaths []string) error {
 // so a failed transfer keeps the previous target intact and cleans up the
 // temp.
 func (s *Service) Download(sessionID, remotePath, localPath string) error {
-	ss, err := s.session(sessionID)
+	plan, err := s.prepareDownload(context.Background(), sessionID, remotePath, localPath)
 	if err != nil {
 		return err
 	}
-	client, cwd, err := ss.ensure()
-	if err != nil {
+	t := newTransfer(s.sink, sessionID, "down", plan.name, plan.total)
+	t.start()
+	if err := s.executeDownload(context.Background(), plan, t.add, nil); err != nil {
+		t.fail()
 		return err
+	}
+	t.finish()
+	return nil
+}
+
+type downloadPlan struct {
+	ss           *Session
+	client       sshclient.SFTPClient
+	remoteFile   io.ReadCloser
+	name         string
+	safeTarget   string
+	existingPerm *os.FileMode
+	total        int64
+}
+
+func (s *Service) prepareDownload(ctx context.Context, sessionID, remotePath, localPath string) (*downloadPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ss, client, cwd, err := s.ensureSession(sessionID)
+	if err != nil {
+		return nil, err
 	}
 	remote := JoinRemote(cwd, remotePath)
 	resolvedRemote, err := client.RealPath(remote)
 	if err != nil {
-		return mapRemoteErr(err)
+		return nil, ss.mapErr(client, err)
 	}
 	fi, err := client.Stat(resolvedRemote)
 	if err != nil {
-		return mapRemoteErr(err)
+		return nil, ss.mapErr(client, err)
 	}
 	if isDir(fi) {
-		return errf(apperror.Unknown, "Path is a directory")
+		return nil, errf(apperror.Unknown, "Path is a directory")
 	}
 	safeTarget, err := localpathguard.ResolveTarget(localPath, s.home)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Preserve the mode of an existing regular target; an absent target
 	// keeps the temp's 0600 default. ResolveTarget has already resolved an
 	// existing symlink to an inside-home path, so Stat of safeTarget never
 	// follows an escaping link.
 	var existingPerm *os.FileMode
-	if fi, err := os.Stat(safeTarget); err == nil {
-		if fi.IsDir() {
-			return errf(apperror.Unknown, "Target is a directory")
+	if stat, err := os.Stat(safeTarget); err == nil {
+		if stat.IsDir() {
+			return nil, errf(apperror.Unknown, "Target is a directory")
 		}
-		perm := fi.Mode().Perm()
+		perm := stat.Mode().Perm()
 		existingPerm = &perm
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return errf(apperror.Unknown, "Failed to inspect the local target")
+		return nil, errf(apperror.Unknown, "Failed to inspect the local target")
 	}
-	name := path.Base(resolvedRemote)
-
 	remoteFile, err := client.Open(resolvedRemote)
 	if err != nil {
-		return mapRemoteErr(err)
+		return nil, ss.mapErr(client, err)
 	}
-	transfer := newTransfer(s.sink, sessionID, "down", name, fi.Size())
-	transfer.start()
-	if err := s.downloadFile(remoteFile, filepath.Dir(safeTarget), safeTarget, existingPerm, fi.Size(), transfer); err != nil {
-		transfer.fail()
-		return err
-	}
-	transfer.finish()
-	return nil
+	return &downloadPlan{
+		ss:           ss,
+		client:       client,
+		remoteFile:   remoteFile,
+		name:         path.Base(resolvedRemote),
+		safeTarget:   safeTarget,
+		existingPerm: existingPerm,
+		total:        fi.Size(),
+	}, nil
 }
 
-// downloadFile streams the remote file into a same-directory temp, syncs,
-// closes and atomically replaces the target. The stream must deliver exactly
-// expected bytes: a short read (truncated transfer) or a longer-than-declared
-// stream is refused with a generic error, so a silently corrupted target is
-// never committed. When existingPerm is set (an existing regular target), the
-// temp is chmod'd to that mode before the replace so the overwritten target
-// keeps its permissions; a fresh target keeps the temp's 0600 default. Any
-// failure keeps the previous target intact, closes the remote file and
-// removes the temp.
-func (s *Service) downloadFile(remoteFile io.ReadCloser, dir, target string, existingPerm *os.FileMode, expected int64, transfer *transfer) error {
-	tmp, err := os.CreateTemp(dir, ".nodeshell-download-*")
+func (s *Service) executeDownload(ctx context.Context, plan *downloadPlan, onRead func(int), onFinalizing func()) error {
+	tmpName, err := s.streamDownload(ctx, plan, onRead)
 	if err != nil {
-		_ = remoteFile.Close()
-		return errf(apperror.Unknown, "Failed to create the local temp file")
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if onFinalizing != nil {
+		onFinalizing()
+	}
+	return commitDownload(tmpName, plan.safeTarget, plan.existingPerm)
+}
+
+// streamDownload streams the remote file into a same-directory temp, checks
+// byte count, closes the remote file, and syncs/closes the local temp.
+func (s *Service) streamDownload(ctx context.Context, plan *downloadPlan, onRead func(int)) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(plan.safeTarget), ".nodeshell-download-*")
+	if err != nil {
+		_ = plan.remoteFile.Close()
+		return "", errf(apperror.Unknown, "Failed to create the local temp file")
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -902,36 +1078,55 @@ func (s *Service) downloadFile(remoteFile io.ReadCloser, dir, target string, exi
 			_ = os.Remove(tmpName)
 		}
 	}()
-	pr := &progressReader{r: remoteFile, onRead: transfer.add}
-	n, err := io.Copy(tmp, pr)
+	stop := context.AfterFunc(ctx, func() { _ = plan.remoteFile.Close() })
+	defer stop()
+
+	cr := &contextProgressReader{ctx: ctx, r: plan.remoteFile, onRead: onRead}
+	n, err := io.Copy(tmp, cr)
 	if err != nil {
-		_ = remoteFile.Close()
-		return mapRemoteErr(err)
+		_ = plan.remoteFile.Close()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", plan.ss.mapErr(plan.client, err)
 	}
-	if n != expected {
-		_ = remoteFile.Close()
-		return errf(apperror.Unknown, "Remote file changed during download")
+	stop()
+	if err := ctx.Err(); err != nil {
+		_ = plan.remoteFile.Close()
+		return "", err
 	}
-	if err := remoteFile.Close(); err != nil {
-		return mapRemoteErr(err)
+	if n != plan.total {
+		_ = plan.remoteFile.Close()
+		return "", errf(apperror.Unknown, "Remote file changed during download")
+	}
+	if err := plan.remoteFile.Close(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", plan.ss.mapErr(plan.client, err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return errf(apperror.Unknown, "Failed to flush the local file")
+		return "", errf(apperror.Unknown, "Failed to flush the local file")
 	}
 	if err := tmp.Close(); err != nil {
-		return errf(apperror.Unknown, "Failed to close the local file")
+		return "", errf(apperror.Unknown, "Failed to close the local file")
 	}
+	cleanup = false
+	return tmpName, nil
+}
+
+// commitDownload preserves permissions if needed and atomically replaces target.
+func commitDownload(tmpName, target string, existingPerm *os.FileMode) error {
 	if existingPerm != nil {
-		// The temp is chmod'd before the atomic replace so the overwritten
-		// target never exposes a default-created mode.
 		if err := os.Chmod(tmpName, *existingPerm); err != nil {
+			_ = os.Remove(tmpName)
 			return errf(apperror.Unknown, "Failed to preserve the local file permissions")
 		}
 	}
 	if err := atomicfile.Replace(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
 		return errf(apperror.Unknown, "Failed to finalise the download")
 	}
-	cleanup = false
 	return nil
 }
 
@@ -1008,6 +1203,27 @@ func (c *contextProgressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+func newThrottledProgress(total int64, onProgress func(transferred, total int64, finalizing bool)) (onRead func(int), onFinalizing func()) {
+	if onProgress == nil {
+		return nil, nil
+	}
+	onProgress(0, total, false)
+	var transferred int64
+	lastEmit := time.Now()
+	onRead = func(n int) {
+		transferred += int64(n)
+		now := time.Now()
+		if now.Sub(lastEmit) >= 80*time.Millisecond {
+			lastEmit = now
+			onProgress(transferred, total, false)
+		}
+	}
+	onFinalizing = func() {
+		onProgress(total, total, true)
+	}
+	return onRead, onFinalizing
+}
+
 // UploadWithContext streams a local file to remoteDir with context cancellation and progress updates.
 func (s *Service) UploadWithContext(
 	ctx context.Context,
@@ -1017,96 +1233,12 @@ func (s *Service) UploadWithContext(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	safe, err := localpathguard.ResolveExisting(localPath, s.home)
+	plan, err := s.prepareUpload(ctx, sessionID, remoteDir, "", localPath, true)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(safe)
-	if err != nil {
-		return errf(apperror.Unknown, "Failed to inspect the local file")
-	}
-	if !info.Mode().IsRegular() {
-		return errf(apperror.Unknown, "Upload source is not a regular file")
-	}
-	ss, err := s.session(sessionID)
-	if err != nil {
-		return err
-	}
-	client, cwd, err := ss.ensure()
-	if err != nil {
-		return err
-	}
-	if remoteDir == "" {
-		remoteDir = cwd
-	}
-	name := filepath.Base(safe)
-	target, err := resolveMutable(client, JoinRemote(remoteDir, name))
-	if err != nil {
-		return err
-	}
-	local, err := os.Open(safe)
-	if err != nil {
-		return errf(apperror.Unknown, "Failed to open the local file")
-	}
-	defer local.Close()
-	total := info.Size()
-
-	tmpName := path.Join(path.Dir(target), ".nodeshell-upload-"+s.uuid())
-	remote, err := client.Create(tmpName)
-	if err != nil {
-		return mapRemoteErr(err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = remote.Close()
-			_ = client.Remove(tmpName)
-		}
-	}()
-
-	var transferred int64
-	var lastEmit time.Time
-	if onProgress != nil {
-		onProgress(0, total, false)
-		lastEmit = time.Now()
-	}
-
-	cr := &contextProgressReader{
-		ctx: ctx,
-		r:   local,
-		onRead: func(n int) {
-			transferred += int64(n)
-			now := time.Now()
-			if onProgress != nil && now.Sub(lastEmit) >= 80*time.Millisecond {
-				lastEmit = now
-				onProgress(transferred, total, false)
-			}
-		},
-	}
-
-	if _, err := io.Copy(remote, cr); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return mapRemoteErr(err)
-	}
-	if err := remote.Close(); err != nil {
-		return mapRemoteErr(err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if onProgress != nil {
-		onProgress(total, total, true)
-	}
-	if err := s.commitUpload(client, tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	onRead, onFinalizing := newThrottledProgress(plan.total, onProgress)
+	return s.executeUpload(ctx, plan, onRead, onFinalizing)
 }
 
 // DownloadWithContext streams a remote file to localPath with context cancellation and progress updates.
@@ -1118,142 +1250,18 @@ func (s *Service) DownloadWithContext(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ss, err := s.session(sessionID)
+	plan, err := s.prepareDownload(ctx, sessionID, remotePath, localPath)
 	if err != nil {
 		return err
 	}
-	client, cwd, err := ss.ensure()
-	if err != nil {
-		return err
-	}
-	var remote string
-	if strings.HasPrefix(remotePath, "/") {
-		remote = path.Clean(remotePath)
-	} else {
-		remote = JoinRemote(cwd, remotePath)
-	}
-	resolvedRemote, err := client.RealPath(remote)
-	if err != nil {
-		return mapRemoteErr(err)
-	}
-	fi, err := client.Stat(resolvedRemote)
-	if err != nil {
-		return mapRemoteErr(err)
-	}
-	if isDir(fi) {
-		return errf(apperror.Unknown, "Path is a directory")
-	}
-	safeTarget, err := localpathguard.ResolveTarget(localPath, s.home)
-	if err != nil {
-		return err
-	}
-	var existingPerm *os.FileMode
-	if stat, err := os.Stat(safeTarget); err == nil {
-		if stat.IsDir() {
-			return errf(apperror.Unknown, "Target is a directory")
-		}
-		perm := stat.Mode().Perm()
-		existingPerm = &perm
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return errf(apperror.Unknown, "Failed to inspect the local target")
-	}
-
-	remoteFile, err := client.Open(resolvedRemote)
-	if err != nil {
-		return mapRemoteErr(err)
-	}
-	defer remoteFile.Close()
-
-	total := fi.Size()
-	dir := filepath.Dir(safeTarget)
-	tmp, err := os.CreateTemp(dir, ".nodeshell-download-*")
-	if err != nil {
-		return errf(apperror.Unknown, "Failed to create the local temp file")
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	var transferred int64
-	var lastEmit time.Time
-	if onProgress != nil {
-		onProgress(0, total, false)
-		lastEmit = time.Now()
-	}
-
-	cr := &contextProgressReader{
-		ctx: ctx,
-		r:   remoteFile,
-		onRead: func(n int) {
-			transferred += int64(n)
-			now := time.Now()
-			if onProgress != nil && now.Sub(lastEmit) >= 80*time.Millisecond {
-				lastEmit = now
-				onProgress(transferred, total, false)
-			}
-		},
-	}
-
-	n, err := io.Copy(tmp, cr)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return mapRemoteErr(err)
-	}
-	if n != total {
-		return errf(apperror.Unknown, "Remote file changed during download")
-	}
-	if err := tmp.Sync(); err != nil {
-		return errf(apperror.Unknown, "Failed to flush the local file")
-	}
-	if err := tmp.Close(); err != nil {
-		return errf(apperror.Unknown, "Failed to close the local file")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if onProgress != nil {
-		onProgress(total, total, true)
-	}
-	if existingPerm != nil {
-		if err := os.Chmod(tmpName, *existingPerm); err != nil {
-			return errf(apperror.Unknown, "Failed to preserve the local file permissions")
-		}
-	}
-	if err := atomicfile.Replace(tmpName, safeTarget); err != nil {
-		return errf(apperror.Unknown, "Failed to finalise the download")
-	}
-	cleanup = false
-	return nil
-}
-
-// progressReader reports every byte read through onRead.
-type progressReader struct {
-	r      io.Reader
-	onRead func(int)
-}
-
-func (p *progressReader) Read(b []byte) (int, error) {
-	n, err := p.r.Read(b)
-	if n > 0 {
-		p.onRead(n)
-	}
-	return n, err
+	onRead, onFinalizing := newThrottledProgress(plan.total, onProgress)
+	return s.executeDownload(ctx, plan, onRead, onFinalizing)
 }
 
 // resolveMutable resolves a remote path that may not exist yet (mkdir,
 // rename target, upload target): realpath when it exists, otherwise
 // realpath the parent and re-attach the leaf.
-func resolveMutable(client sshclient.SFTPClient, joined string) (string, error) {
+func resolveMutable(ss *Session, client sshclient.SFTPClient, joined string) (string, error) {
 	resolved, err := client.RealPath(joined)
 	if err == nil {
 		return resolved, nil
@@ -1261,6 +1269,7 @@ func resolveMutable(client sshclient.SFTPClient, joined string) (string, error) 
 	parent := JoinRemote(joined, "..")
 	absParent, err := client.RealPath(parent)
 	if err != nil {
+		ss.invalidateIfBroken(client, err)
 		return "", errf(apperror.Unknown, "Failed to resolve the remote parent directory")
 	}
 	base := path.Base(joined)

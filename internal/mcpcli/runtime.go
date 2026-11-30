@@ -245,16 +245,25 @@ type CallOpts struct {
 	// Title is shown in the permission prompt. Empty uses the runtime
 	// metadata title.
 	Title string
+	// NoChdir skips the sftp_list chdir side effect so the in-app Agent does
+	// not move the GUI SFTP panel's working directory.
+	NoChdir bool
 }
 
 // authorize is the user-consent step before a sensitive tool runs. Nil Auth
 // skips only this prompt (MCP external mode / tests) and must not be read as
 // skipping path, session, host-key, or argument checks. The request never
-// carries file contents or passwords.
+// carries file contents or passwords. Holding begin(sessionID) while blocked
+// in Authorize ensures the idle reaper cannot close the session mid-prompt.
 func (r *Runtime) authorize(ctx context.Context, opts CallOpts, tool, sessionID, summary, detail string) error {
 	if r.auth == nil {
 		return nil
 	}
+	done, err := r.begin(sessionID)
+	if err != nil {
+		return err
+	}
+	defer done()
 	source := opts.Source
 	if source == "" {
 		source = permission.SourceMCP
@@ -320,6 +329,9 @@ func (r *Runtime) onClosed(sessionID string) {
 
 // ListHosts returns the saved hosts as the list_hosts DTO (no secrets).
 func (r *Runtime) ListHosts() ([]HostDTO, error) {
+	if r.hosts == nil {
+		return nil, &Error{Code: apperror.Unknown, Message: "Host store is not initialised"}
+	}
 	list, err := r.hosts.List()
 	if err != nil {
 		return nil, err
@@ -360,6 +372,12 @@ func (r *Runtime) ListSessions() []SessionDTO {
 // verbatim (which resolves saved credentials itself); the runtime never reads
 // or stores plaintext credentials.
 func (r *Runtime) ConnectHost(ctx context.Context, hostID string, opts sessions.ConnectOptions) (ConnectResult, error) {
+	if r.hosts == nil {
+		return ConnectResult{}, &Error{Code: apperror.Unknown, Message: "Host store is not initialised"}
+	}
+	if r.manager == nil {
+		return ConnectResult{}, &Error{Code: apperror.Unknown, Message: "Session manager is not initialised"}
+	}
 	if err := r.reserve(); err != nil {
 		return ConnectResult{}, err
 	}
@@ -557,6 +575,10 @@ type sftpResult[T any] struct {
 // tools route through this helper; the ctx-aware operations (run_command,
 // connect) pass ctx into the manager directly.
 func sftpOp[T any](r *Runtime, ctx context.Context, sessionID string, run func() (T, error)) (T, error) {
+	if ctx.Err() != nil {
+		var zero T
+		return zero, &Error{Code: apperror.Cancelled, Message: "Operation cancelled"}
+	}
 	ch := make(chan sftpResult[T], 1)
 	go func() {
 		v, err := run()
@@ -581,6 +603,20 @@ func sftpOp[T any](r *Runtime, ctx context.Context, sessionID string, run func()
 	}
 }
 
+func withSessionSFTP[T any](r *Runtime, ctx context.Context, sessionID string, run func() (T, error)) (T, error) {
+	done, err := r.begin(sessionID)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer done()
+	if r.sftp == nil {
+		var zero T
+		return zero, &Error{Code: apperror.Unknown, Message: "SFTP is not initialised"}
+	}
+	return sftpOp(r, ctx, sessionID, run)
+}
+
 // SftpList lists the session's remote directory; an optional path is chdir'd
 // first (the TS side effect).
 func (r *Runtime) SftpList(ctx context.Context, sessionID, remotePath string) (SftpListResult, error) {
@@ -592,15 +628,7 @@ func (r *Runtime) SftpList(ctx context.Context, sessionID, remotePath string) (S
 // false the path is listed in place and the session cwd is left alone — the
 // in-app Agent uses that so the GUI SFTP panel does not jump.
 func (r *Runtime) sftpList(ctx context.Context, sessionID, remotePath string, chdir bool) (SftpListResult, error) {
-	done, err := r.begin(sessionID)
-	if err != nil {
-		return SftpListResult{}, err
-	}
-	defer done()
-	if r.sftp == nil {
-		return SftpListResult{}, &Error{Code: apperror.Unknown, Message: "SFTP is not initialised"}
-	}
-	return sftpOp(r, ctx, sessionID, func() (SftpListResult, error) {
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpListResult, error) {
 		listPath := remotePath
 		if chdir {
 			if remotePath != "" {
@@ -610,8 +638,14 @@ func (r *Runtime) sftpList(ctx context.Context, sessionID, remotePath string, ch
 			}
 			listPath = ""
 		}
+		if err := ctx.Err(); err != nil {
+			return SftpListResult{}, err
+		}
 		cwd, err := r.sftp.Cwd(sessionID)
 		if err != nil {
+			return SftpListResult{}, err
+		}
+		if err := ctx.Err(); err != nil {
 			return SftpListResult{}, err
 		}
 		entries, err := r.sftp.List(sessionID, listPath)
@@ -625,15 +659,7 @@ func (r *Runtime) sftpList(ctx context.Context, sessionID, remotePath string, ch
 // SftpRead reads a remote text file with the 512KiB cap; the result carries
 // the resolved remote path.
 func (r *Runtime) SftpRead(ctx context.Context, sessionID, remotePath string) (SftpReadResult, error) {
-	done, err := r.begin(sessionID)
-	if err != nil {
-		return SftpReadResult{}, err
-	}
-	defer done()
-	if r.sftp == nil {
-		return SftpReadResult{}, &Error{Code: apperror.Unknown, Message: "SFTP is not initialised"}
-	}
-	return sftpOp(r, ctx, sessionID, func() (SftpReadResult, error) {
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpReadResult, error) {
 		resolved, content, err := r.sftp.ReadText(sessionID, remotePath, MaxFileBytes)
 		if err != nil {
 			return SftpReadResult{}, err
@@ -645,15 +671,7 @@ func (r *Runtime) SftpRead(ctx context.Context, sessionID, remotePath string) (S
 // SftpWrite writes UTF-8 text (512KiB cap) and returns the resolved remote
 // path of the written target.
 func (r *Runtime) SftpWrite(ctx context.Context, sessionID, remotePath, content string) (SftpWriteResult, error) {
-	done, err := r.begin(sessionID)
-	if err != nil {
-		return SftpWriteResult{}, err
-	}
-	defer done()
-	if r.sftp == nil {
-		return SftpWriteResult{}, &Error{Code: apperror.Unknown, Message: "SFTP is not initialised"}
-	}
-	return sftpOp(r, ctx, sessionID, func() (SftpWriteResult, error) {
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpWriteResult, error) {
 		resolved, err := r.sftp.WriteText(sessionID, remotePath, content, MaxFileBytes)
 		if err != nil {
 			return SftpWriteResult{}, err
@@ -666,15 +684,7 @@ func (r *Runtime) SftpWrite(ctx context.Context, sessionID, remotePath, content 
 // remote directory, optionally under an explicit remote name (the service
 // enforces the home boundary and the atomic commit).
 func (r *Runtime) SftpUpload(ctx context.Context, sessionID, localPath, remoteName string) (SftpUploadResult, error) {
-	done, err := r.begin(sessionID)
-	if err != nil {
-		return SftpUploadResult{}, err
-	}
-	defer done()
-	if r.sftp == nil {
-		return SftpUploadResult{}, &Error{Code: apperror.Unknown, Message: "SFTP is not initialised"}
-	}
-	return sftpOp(r, ctx, sessionID, func() (SftpUploadResult, error) {
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpUploadResult, error) {
 		if err := r.sftp.UploadAs(sessionID, localPath, remoteName); err != nil {
 			return SftpUploadResult{}, err
 		}
@@ -694,15 +704,7 @@ func (r *Runtime) SftpUpload(ctx context.Context, sessionID, localPath, remoteNa
 // parent before the download's mkdir), so a guard failure leaves no side
 // effect.
 func (r *Runtime) SftpDownload(ctx context.Context, sessionID, remotePath, localPath string) (SftpDownloadResult, error) {
-	done, err := r.begin(sessionID)
-	if err != nil {
-		return SftpDownloadResult{}, err
-	}
-	defer done()
-	if r.sftp == nil {
-		return SftpDownloadResult{}, &Error{Code: apperror.Unknown, Message: "SFTP is not initialised"}
-	}
-	return sftpOp(r, ctx, sessionID, func() (SftpDownloadResult, error) {
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpDownloadResult, error) {
 		if err := r.sftp.Download(sessionID, remotePath, localPath); err != nil {
 			return SftpDownloadResult{}, err
 		}

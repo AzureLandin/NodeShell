@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,12 +48,12 @@ func callString(t *testing.T, rt *Runtime, tool string, args map[string]any) any
 // disconnect.
 func TestMcpIntegrationFullChain(t *testing.T) {
 	srvExec := sshtest.New(t)
-	srvExec.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
-	srvExec.OnExec = sshtest.EchoExec
+	srvExec.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
+	srvExec.SetOnExec(sshtest.EchoExec)
 
 	srvRoot := t.TempDir()
 	srvSftp := sshtest.New(t)
-	srvSftp.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srvSftp.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	srvSftp.EnableSFTP(srvRoot, false)
 
 	home := t.TempDir()
@@ -176,7 +177,7 @@ func TestMcpIntegrationFullChain(t *testing.T) {
 func TestMcpHomeEscape(t *testing.T) {
 	srvRoot := t.TempDir()
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	srv.EnableSFTP(srvRoot, false)
 
 	home := t.TempDir()
@@ -232,7 +233,7 @@ func newIntegrationRuntimeWithServer(t *testing.T, srv *sshtest.Server, home str
 func TestMcpFileSizeCaps(t *testing.T) {
 	srvRoot := t.TempDir()
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	srv.EnableSFTP(srvRoot, false)
 
 	home := t.TempDir()
@@ -274,16 +275,18 @@ func TestMcpFileSizeCaps(t *testing.T) {
 // without an explicit disconnect.
 func TestMcpRemoteCloseRemovesSession(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	shellSeen := make(chan struct{})
-	srv.OnShell = func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	allowClose := make(chan struct{})
+	var shellOnce sync.Once
+	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		go func() {
 			for req := range reqs {
 				switch req.Type {
 				case "pty-req", "shell", "exec":
 					_ = req.Reply(true, nil)
 					if req.Type == "shell" {
-						close(shellSeen)
+						shellOnce.Do(func() { close(shellSeen) })
 					}
 				default:
 					_ = req.Reply(false, nil)
@@ -291,17 +294,25 @@ func TestMcpRemoteCloseRemovesSession(t *testing.T) {
 			}
 		}()
 		<-shellSeen
+		<-allowClose
 		_ = ch.Close() // remote close after the shell is up
-	}
+	})
 
 	home := t.TempDir()
 	rt, _, _, _, created := newIntegrationRuntimeWithServer(t, srv, home)
 	t.Cleanup(rt.DisposeAll)
 
 	conn := callString(t, rt, "connect_host", map[string]any{"hostId": created.Id, "password": "secret"}).(ConnectResult)
+	select {
+	case <-shellSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shell request was not seen")
+	}
 	if len(rt.ListSessions()) != 1 {
+		close(allowClose)
 		t.Fatalf("ListSessions right after connect = %+v", rt.ListSessions())
 	}
+	close(allowClose)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if len(rt.ListSessions()) == 0 {
@@ -323,7 +334,7 @@ func TestMcpRemoteCloseRemovesSession(t *testing.T) {
 // operations fail with SESSION_NOT_FOUND.
 func TestMcpDisposeAllEndsSessions(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	srv.EnableSFTP(t.TempDir(), false)
 
 	home := t.TempDir()

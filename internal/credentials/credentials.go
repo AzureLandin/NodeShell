@@ -351,6 +351,16 @@ func (s *Store) saveChunked(hostID string, old *manifest, data []byte) error {
 	return nil
 }
 
+func (s *Store) deleteGeneration(hostID, generation string, chunks int) error {
+	limit := min(chunks, maxChunks)
+	for i := 0; i < limit; i++ {
+		if err := s.backend.Delete(s.service, chunkAccount(hostID, generation, i)); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
 // cleanupNewChunks best-effort deletes chunks [0, written) of a generation
 // that was never committed. Deletes are retried a bounded number of times so
 // a transient failure does not orphan the whole generation; a persistent
@@ -358,13 +368,7 @@ func (s *Store) saveChunked(hostID string, old *manifest, data []byte) error {
 // so no protocol change can make it reachable again).
 func (s *Store) cleanupNewChunks(hostID, generation string, written int) {
 	for attempt := 0; attempt < 3; attempt++ {
-		remaining := false
-		for i := 0; i < written; i++ {
-			if err := s.backend.Delete(s.service, chunkAccount(hostID, generation, i)); err != nil && !errors.Is(err, ErrNotFound) {
-				remaining = true
-			}
-		}
-		if !remaining {
+		if s.deleteGeneration(hostID, generation, written) == nil {
 			return
 		}
 	}
@@ -404,14 +408,7 @@ func (s *Store) drainPrevious(hostID string, refs []chunkRef) []chunkRef {
 			pending = append(pending, ref)
 			continue
 		}
-		complete := true
-		for i := 0; i < ref.Chunks && i < maxChunks; i++ {
-			if err := s.backend.Delete(s.service, chunkAccount(hostID, ref.Generation, i)); err != nil && !errors.Is(err, ErrNotFound) {
-				complete = false
-				break
-			}
-		}
-		if !complete {
+		if s.deleteGeneration(hostID, ref.Generation, ref.Chunks) != nil {
 			pending = append(pending, ref)
 		}
 	}
@@ -452,26 +449,16 @@ func (s *Store) Clear(hostID string) error {
 	if m, ok := parseManifest(raw); ok {
 		for pi := 0; pi < len(m.Previous) && pi < maxPrevious; pi++ {
 			ref := m.Previous[pi]
-			for i := 0; i < ref.Chunks && i < maxChunks; i++ {
-				if err := s.backend.Delete(s.service, chunkAccount(hostID, ref.Generation, i)); err != nil {
-					if errors.Is(err, ErrNotFound) {
-						continue
-					}
-					// The primary is retained so the secret stays recoverable
-					// and a retry can finish the removal.
-					return s.backendError(err)
-				}
-			}
-		}
-		for i := 0; i < m.Chunks && i < maxChunks; i++ {
-			if err := s.backend.Delete(s.service, chunkAccount(hostID, m.Generation, i)); err != nil {
-				if errors.Is(err, ErrNotFound) {
-					continue
-				}
+			if err := s.deleteGeneration(hostID, ref.Generation, ref.Chunks); err != nil {
 				// The primary is retained so the secret stays recoverable
 				// and a retry can finish the removal.
 				return s.backendError(err)
 			}
+		}
+		if err := s.deleteGeneration(hostID, m.Generation, m.Chunks); err != nil {
+			// The primary is retained so the secret stays recoverable
+			// and a retry can finish the removal.
+			return s.backendError(err)
 		}
 	}
 	if err := s.backend.Delete(s.service, hostID); err != nil {

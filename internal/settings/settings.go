@@ -245,92 +245,64 @@ func (s *Store) Set(patch Patch) (AppSettings, error) {
 	if err != nil {
 		return AppSettings{}, err
 	}
-	lang, fam, size, idle, max, theme :=
-		current.Language, current.TerminalFontFamily,
-		float64(current.TerminalFontSize), float64(current.McpIdleTimeoutMinutes),
-		float64(current.McpMaxSessions), current.ThemePreference
-	agentURL, agentModel, permPolicy := current.AgentBaseURL, current.AgentModel, current.PermissionPolicy
-	mcpPermMode := current.McpPermissionMode
-	providers := current.AgentProviders
-	defaultID, defaultModel := current.AgentDefaultProviderID, current.AgentDefaultModel
-	contextWindow := float64(current.AgentContextWindow)
-	thinkingStrength := current.AgentThinkingStrength
-	compression := current.AgentContextCompression
-	if patch.Language != nil {
-		lang = *patch.Language
-	}
-	if patch.TerminalFontFamily != nil {
-		fam = *patch.TerminalFontFamily
-	}
-	if patch.TerminalFontSize != nil {
-		size = *patch.TerminalFontSize
-	}
-	if patch.McpIdleTimeoutMinutes != nil {
-		idle = *patch.McpIdleTimeoutMinutes
-	}
-	if patch.McpMaxSessions != nil {
-		max = *patch.McpMaxSessions
-	}
-	if patch.ThemePreference != nil {
-		theme = *patch.ThemePreference
-	}
-	if patch.AgentBaseURL != nil {
-		agentURL = *patch.AgentBaseURL
-	}
-	if patch.AgentModel != nil {
-		agentModel = *patch.AgentModel
-	}
-	if patch.AgentProviders != nil {
-		providers = normalizeProviderList(*patch.AgentProviders)
-	}
-	if patch.AgentDefaultProviderID != nil {
-		defaultID = *patch.AgentDefaultProviderID
-	}
-	if patch.AgentDefaultModel != nil {
-		defaultModel = *patch.AgentDefaultModel
-	}
-	if patch.AgentContextWindow != nil {
-		contextWindow = *patch.AgentContextWindow
-	}
-	if patch.AgentThinkingStrength != nil {
-		thinkingStrength = *patch.AgentThinkingStrength
-	}
-	if patch.AgentContextCompression != nil {
-		compression = *patch.AgentContextCompression
-	}
-	if patch.PermissionPolicy != nil {
-		permPolicy = *patch.PermissionPolicy
-	}
-	if patch.McpPermissionMode != nil {
-		mcpPermMode = *patch.McpPermissionMode
-	}
-	defaultID, defaultModel = normalizeAgentDefault(defaultID, defaultModel, providers)
-	next := AppSettings{
-		Language:                normalizeLanguage(lang),
-		TerminalFontFamily:      normalizeTerminalFontFamily(fam),
-		TerminalFontSize:        normalizeTerminalFontSize(size),
-		McpIdleTimeoutMinutes:   normalizeMcpIdleTimeoutMinutes(idle),
-		McpMaxSessions:          normalizeMcpMaxSessions(max),
-		ThemePreference:         normalizeThemePreference(theme),
-		AgentBaseURL:            normalizeAgentBaseURL(agentURL),
-		AgentModel:              normalizeAgentModel(agentModel),
-		AgentProviders:          providers,
-		AgentDefaultProviderID:  defaultID,
-		AgentDefaultModel:       defaultModel,
-		AgentProvidersPresent:   true,
-		AgentContextWindow:      normalizeAgentContextWindow(contextWindow),
-		AgentThinkingStrength:   normalizeAgentThinkingStrength(thinkingStrength),
-		AgentContextCompression: normalizeAgentContextCompression(compression),
-		PermissionPolicy:        normalizePermissionPolicy(permPolicy),
-		McpPermissionMode:       normalizeMcpPermissionMode(mcpPermMode),
-	}
-	if next.AgentProviders == nil {
-		next.AgentProviders = []AgentProvider{}
-	}
+	next := normalizeValues(applyPatch(current, patch))
 	if err := s.write(next); err != nil {
 		return AppSettings{}, err
 	}
 	return next, nil
+}
+
+func applyStr(dst, src *string) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func applyFloat(dst, src *float64) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func applyPatch(current AppSettings, patch Patch) rawValues {
+	v := rawValues{
+		language:                current.Language,
+		terminalFontFamily:      current.TerminalFontFamily,
+		terminalFontSize:        float64(current.TerminalFontSize),
+		mcpIdleTimeoutMinutes:   float64(current.McpIdleTimeoutMinutes),
+		mcpMaxSessions:          float64(current.McpMaxSessions),
+		themePreference:         current.ThemePreference,
+		agentBaseURL:            current.AgentBaseURL,
+		agentModel:              current.AgentModel,
+		agentProviders:          current.AgentProviders,
+		agentProvidersPresent:   true,
+		agentDefaultProviderID:  current.AgentDefaultProviderID,
+		agentDefaultModel:       current.AgentDefaultModel,
+		agentContextWindow:      float64(current.AgentContextWindow),
+		agentThinkingStrength:   current.AgentThinkingStrength,
+		agentContextCompression: current.AgentContextCompression,
+		permissionPolicy:        current.PermissionPolicy,
+		mcpPermissionMode:       current.McpPermissionMode,
+	}
+	applyStr(&v.language, patch.Language)
+	applyStr(&v.terminalFontFamily, patch.TerminalFontFamily)
+	applyFloat(&v.terminalFontSize, patch.TerminalFontSize)
+	applyFloat(&v.mcpIdleTimeoutMinutes, patch.McpIdleTimeoutMinutes)
+	applyFloat(&v.mcpMaxSessions, patch.McpMaxSessions)
+	applyStr(&v.themePreference, patch.ThemePreference)
+	applyStr(&v.agentBaseURL, patch.AgentBaseURL)
+	applyStr(&v.agentModel, patch.AgentModel)
+	if patch.AgentProviders != nil {
+		v.agentProviders = normalizeProviderList(*patch.AgentProviders)
+	}
+	applyStr(&v.agentDefaultProviderID, patch.AgentDefaultProviderID)
+	applyStr(&v.agentDefaultModel, patch.AgentDefaultModel)
+	applyFloat(&v.agentContextWindow, patch.AgentContextWindow)
+	applyStr(&v.agentThinkingStrength, patch.AgentThinkingStrength)
+	applyStr(&v.agentContextCompression, patch.AgentContextCompression)
+	applyStr(&v.permissionPolicy, patch.PermissionPolicy)
+	applyStr(&v.mcpPermissionMode, patch.McpPermissionMode)
+	return v
 }
 
 func (s *Store) write(data AppSettings) error {
@@ -414,15 +386,10 @@ func normalizeThemePreference(value string) string {
 // else falls back to the default, so a corrupt or hostile settings file can
 // never redirect the assistant to a non-HTTP scheme (file:, data:).
 func normalizeAgentBaseURL(value string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(value), "/")
-	if trimmed == "" || len(trimmed) > AgentFieldMaxLen {
-		return Defaults.AgentBaseURL
+	if u, ok := parseAgentBaseURL(value); ok {
+		return u
 	}
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
-		return Defaults.AgentBaseURL
-	}
-	return trimmed
+	return Defaults.AgentBaseURL
 }
 
 func normalizeAgentModel(value string) string {
@@ -787,6 +754,53 @@ func clampRound(min, max int, v float64) int {
 	return int(math.Round(math.Min(float64(max), math.Max(float64(min), v))))
 }
 
+type rawValues struct {
+	language                string
+	terminalFontFamily      string
+	terminalFontSize        float64
+	mcpIdleTimeoutMinutes   float64
+	mcpMaxSessions          float64
+	themePreference         string
+	agentBaseURL            string
+	agentModel              string
+	agentProviders          []AgentProvider
+	agentProvidersPresent   bool
+	agentDefaultProviderID  string
+	agentDefaultModel       string
+	agentContextWindow      float64
+	agentThinkingStrength   string
+	agentContextCompression string
+	permissionPolicy        string
+	mcpPermissionMode       string
+}
+
+func normalizeValues(v rawValues) AppSettings {
+	providers := v.agentProviders
+	if v.agentProvidersPresent && providers == nil {
+		providers = []AgentProvider{}
+	}
+	defaultID, defaultModel := normalizeAgentDefault(v.agentDefaultProviderID, v.agentDefaultModel, providers)
+	return AppSettings{
+		Language:                normalizeLanguage(v.language),
+		TerminalFontFamily:      normalizeTerminalFontFamily(v.terminalFontFamily),
+		TerminalFontSize:        normalizeTerminalFontSize(v.terminalFontSize),
+		McpIdleTimeoutMinutes:   normalizeMcpIdleTimeoutMinutes(v.mcpIdleTimeoutMinutes),
+		McpMaxSessions:          normalizeMcpMaxSessions(v.mcpMaxSessions),
+		ThemePreference:         normalizeThemePreference(v.themePreference),
+		AgentBaseURL:            normalizeAgentBaseURL(v.agentBaseURL),
+		AgentModel:              normalizeAgentModel(v.agentModel),
+		AgentProviders:          providers,
+		AgentDefaultProviderID:  defaultID,
+		AgentDefaultModel:       defaultModel,
+		AgentProvidersPresent:   v.agentProvidersPresent,
+		AgentContextWindow:      normalizeAgentContextWindow(v.agentContextWindow),
+		AgentThinkingStrength:   normalizeAgentThinkingStrength(v.agentThinkingStrength),
+		AgentContextCompression: normalizeAgentContextCompression(v.agentContextCompression),
+		PermissionPolicy:        normalizePermissionPolicy(v.permissionPolicy),
+		McpPermissionMode:       normalizeMcpPermissionMode(v.mcpPermissionMode),
+	}
+}
+
 func normalizeSettings(raw fileSettings) AppSettings {
 	url := normalizeAgentBaseURL(coerceString(raw.AgentBaseURL))
 	model := normalizeAgentModel(coerceString(raw.AgentModel))
@@ -794,33 +808,25 @@ func normalizeSettings(raw fileSettings) AppSettings {
 	if !present && raw.rawWasObject {
 		providers = []AgentProvider{synthesiseLegacyProvider(url, model)}
 	}
-	if present && providers == nil {
-		providers = []AgentProvider{}
-	}
-	defaultID, defaultModel := normalizeAgentDefault(
-		coerceString(raw.AgentDefaultProviderID),
-		coerceString(raw.AgentDefaultModel),
-		providers,
-	)
-	return AppSettings{
-		Language:                normalizeLanguage(coerceString(raw.Language)),
-		TerminalFontFamily:      normalizeTerminalFontFamily(coerceString(raw.TerminalFontFamily)),
-		TerminalFontSize:        normalizeTerminalFontSize(coerceNumber(raw.TerminalFontSize)),
-		McpIdleTimeoutMinutes:   normalizeMcpIdleTimeoutMinutes(coerceNumber(raw.McpIdleTimeoutMinutes)),
-		McpMaxSessions:          normalizeMcpMaxSessions(coerceNumber(raw.McpMaxSessions)),
-		ThemePreference:         normalizeThemePreference(coerceString(raw.ThemePreference)),
-		AgentBaseURL:            url,
-		AgentModel:              model,
-		AgentProviders:          providers,
-		AgentDefaultProviderID:  defaultID,
-		AgentDefaultModel:       defaultModel,
-		AgentProvidersPresent:   present,
-		AgentContextWindow:      normalizeAgentContextWindow(coerceNumber(raw.AgentContextWindow)),
-		AgentThinkingStrength:   normalizeAgentThinkingStrength(coerceString(raw.AgentThinkingStrength)),
-		AgentContextCompression: normalizeAgentContextCompression(coerceString(raw.AgentContextCompression)),
-		PermissionPolicy:        normalizePermissionPolicy(coerceString(raw.PermissionPolicy)),
-		McpPermissionMode:       normalizeMcpPermissionMode(coerceString(raw.McpPermissionMode)),
-	}
+	return normalizeValues(rawValues{
+		language:                coerceString(raw.Language),
+		terminalFontFamily:      coerceString(raw.TerminalFontFamily),
+		terminalFontSize:        coerceNumber(raw.TerminalFontSize),
+		mcpIdleTimeoutMinutes:   coerceNumber(raw.McpIdleTimeoutMinutes),
+		mcpMaxSessions:          coerceNumber(raw.McpMaxSessions),
+		themePreference:         coerceString(raw.ThemePreference),
+		agentBaseURL:            url,
+		agentModel:              model,
+		agentProviders:          providers,
+		agentProvidersPresent:   present,
+		agentDefaultProviderID:  coerceString(raw.AgentDefaultProviderID),
+		agentDefaultModel:       coerceString(raw.AgentDefaultModel),
+		agentContextWindow:      coerceNumber(raw.AgentContextWindow),
+		agentThinkingStrength:   coerceString(raw.AgentThinkingStrength),
+		agentContextCompression: coerceString(raw.AgentContextCompression),
+		permissionPolicy:        coerceString(raw.PermissionPolicy),
+		mcpPermissionMode:       coerceString(raw.McpPermissionMode),
+	})
 }
 
 func normalizeMcpPermissionMode(value string) string {

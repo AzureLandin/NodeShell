@@ -14,8 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
 
 	"nodeshell/internal/apperror"
 	"nodeshell/internal/knownhosts"
@@ -56,7 +59,7 @@ func newTestService(t *testing.T, root, home string, readOnly bool) (*Service, *
 func newTestServiceWrapped(t *testing.T, root, home string, readOnly bool, wrap func(sshclient.SFTPClient) sshclient.SFTPClient) (*Service, *recordSink) {
 	t.Helper()
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	srv.EnableSFTP(root, readOnly)
 	host, port := splitAddr(t, srv.Addr)
 	k := knownhosts.New(t.TempDir())
@@ -1884,7 +1887,6 @@ func (f *fakeClient) Open(string) (io.ReadCloser, error) {
 }
 func (f *fakeClient) Create(string) (io.WriteCloser, error) { return nopWriteCloser{}, nil }
 func (f *fakeClient) Mkdir(string) error                    { return nil }
-func (f *fakeClient) MkdirAll(string) error                 { return nil }
 func (f *fakeClient) Remove(string) error                   { return nil }
 func (f *fakeClient) RemoveDirectory(string) error          { return nil }
 func (f *fakeClient) Rename(string, string) error           { return nil }
@@ -2281,5 +2283,397 @@ func makeLocalSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlink unavailable (no privilege): %v", err)
+	}
+}
+
+type blockingOpener struct {
+	entered chan struct{}
+	release chan struct{}
+	client  sshclient.SFTPClient
+}
+
+func (o *blockingOpener) NewSFTPClient(string) (sshclient.SFTPClient, error) {
+	close(o.entered)
+	<-o.release
+	return o.client, nil
+}
+
+type closeTrackingClient struct {
+	sshclient.SFTPClient
+	closed atomic.Bool
+}
+
+func (c *closeTrackingClient) Close() error {
+	c.closed.Store(true)
+	return c.SFTPClient.Close()
+}
+
+// Regression: Dispose() while NewSFTPClient is blocked must return immediately
+// without deadlocking on ss.mu, and the late opened client must be closed.
+func TestDisposeWhileOpeningDoesNotDeadlockAndClosesLateClient(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	realSvc, _ := newTestService(t, root, home, false)
+	realClient, err := realSvc.opener.NewSFTPClient("s1")
+	if err != nil {
+		t.Fatalf("NewSFTPClient: %v", err)
+	}
+	tracked := &closeTrackingClient{SFTPClient: realClient}
+
+	opener := &blockingOpener{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		client:  tracked,
+	}
+	svc := New(Deps{Opener: opener, Home: home})
+
+	listErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.List("s1", "")
+		listErrCh <- err
+	}()
+	<-opener.entered
+
+	disposeDone := make(chan struct{})
+	go func() {
+		svc.Dispose("s1")
+		close(disposeDone)
+	}()
+
+	select {
+	case <-disposeDone:
+	case <-time.After(time.Second):
+		close(opener.release)
+		t.Fatal("Dispose deadlocked while NewSFTPClient was blocked")
+	}
+
+	close(opener.release)
+	if err := <-listErrCh; err == nil {
+		t.Fatal("expected List to fail after Dispose")
+	}
+	if !tracked.closed.Load() {
+		t.Fatal("late opened SFTP client was not closed after Dispose")
+	}
+}
+
+type brokenOnceClient struct {
+	sshclient.SFTPClient
+	failReadDir atomic.Bool
+	closed      atomic.Bool
+}
+
+func (c *brokenOnceClient) ReadDir(p string) ([]os.FileInfo, error) {
+	if c.failReadDir.Load() {
+		return nil, sftp.ErrSSHFxConnectionLost
+	}
+	return c.SFTPClient.ReadDir(p)
+}
+
+func (c *brokenOnceClient) Close() error {
+	c.closed.Store(true)
+	return c.SFTPClient.Close()
+}
+
+type swapOpener struct {
+	mu      sync.Mutex
+	clients []sshclient.SFTPClient
+	calls   int
+}
+
+func (o *swapOpener) NewSFTPClient(string) (sshclient.SFTPClient, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	c := o.clients[o.calls]
+	o.calls++
+	return c, nil
+}
+
+// Regression: a broken SFTP transport error (ErrSSHFxConnectionLost) must
+// invalidate the cached client so the next call reopens a fresh one.
+func TestBrokenClientInvalidatedAndReopened(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	writeLocal(t, filepath.Join(root, "sub", "hello.txt"), "hi")
+	realSvc, _ := newTestService(t, root, home, false)
+	c1, err := realSvc.opener.NewSFTPClient("s1")
+	if err != nil {
+		t.Fatalf("NewSFTPClient 1: %v", err)
+	}
+	c2, err := realSvc.opener.NewSFTPClient("s1")
+	if err != nil {
+		t.Fatalf("NewSFTPClient 2: %v", err)
+	}
+	t.Cleanup(func() { _ = c2.Close() })
+
+	broken := &brokenOnceClient{SFTPClient: c1}
+	svc := New(Deps{
+		Opener: &swapOpener{clients: []sshclient.SFTPClient{broken, c2}},
+		Home:   home,
+	})
+	if _, err := svc.Chdir("s1", "sub"); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	broken.failReadDir.Store(true)
+	if _, err := svc.List("s1", ""); err == nil {
+		t.Fatal("expected List to fail on broken client")
+	}
+	if !broken.closed.Load() {
+		t.Fatal("broken client was not closed upon invalidation")
+	}
+	entries, err := svc.List("s1", "")
+	if err != nil {
+		t.Fatalf("List after reopen: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name != "hello.txt" {
+		t.Fatalf("entries after reopen = %+v, want [hello.txt]", entries)
+	}
+}
+
+type errOpener struct{ err error }
+
+func (o errOpener) NewSFTPClient(string) (sshclient.SFTPClient, error) { return nil, o.err }
+
+// Regression: calling SFTP methods with unknown/closed session IDs must not
+// leak empty Session entries in s.sessions.
+func TestUnknownSessionDoesNotLeakMapEntries(t *testing.T) {
+	svc := New(Deps{
+		Opener: errOpener{err: errf(apperror.SessionNotFound, "Session not found")},
+		Home:   t.TempDir(),
+	})
+	for i := 0; i < 10; i++ {
+		_, _ = svc.List(fmt.Sprintf("unknown-%d", i), "")
+	}
+	svc.mu.Lock()
+	n := len(svc.sessions)
+	svc.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("s.sessions leaked %d entries for unknown sessions", n)
+	}
+}
+
+func TestUploadAndDownloadWithContextSuccessAndProgress(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	svc, _ := newTestService(t, root, home, false)
+	const sid = "s1"
+
+	payload := strings.Repeat("ctx-transfer-", 500)
+	src := filepath.Join(home, "ctx.bin")
+	writeLocal(t, src, payload)
+
+	var upEvents []bool
+	if err := svc.UploadWithContext(context.Background(), sid, "", src, func(transferred, total int64, finalizing bool) {
+		if total != int64(len(payload)) {
+			t.Fatalf("upload total = %d, want %d", total, len(payload))
+		}
+		upEvents = append(upEvents, finalizing)
+	}); err != nil {
+		t.Fatalf("UploadWithContext: %v", err)
+	}
+	if len(upEvents) < 2 || upEvents[0] || !upEvents[len(upEvents)-1] {
+		t.Fatalf("upload progress finalizing sequence = %v, want [false ... true]", upEvents)
+	}
+	gotRemote, err := os.ReadFile(filepath.Join(root, "ctx.bin"))
+	if err != nil || string(gotRemote) != payload {
+		t.Fatalf("remote file mismatch: err=%v len=%d", err, len(gotRemote))
+	}
+
+	dlTarget := filepath.Join(home, "dl.bin")
+	var downEvents []bool
+	if err := svc.DownloadWithContext(context.Background(), sid, "ctx.bin", dlTarget, func(transferred, total int64, finalizing bool) {
+		if total != int64(len(payload)) {
+			t.Fatalf("download total = %d, want %d", total, len(payload))
+		}
+		downEvents = append(downEvents, finalizing)
+	}); err != nil {
+		t.Fatalf("DownloadWithContext: %v", err)
+	}
+	if len(downEvents) < 2 || downEvents[0] || !downEvents[len(downEvents)-1] {
+		t.Fatalf("download progress finalizing sequence = %v, want [false ... true]", downEvents)
+	}
+	gotLocal, err := os.ReadFile(dlTarget)
+	if err != nil || string(gotLocal) != payload {
+		t.Fatalf("downloaded file mismatch: err=%v len=%d", err, len(gotLocal))
+	}
+}
+
+type stalledStream struct {
+	started chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (s *stalledStream) signalStart() {
+	s.once.Do(func() { close(s.started) })
+}
+
+func (s *stalledStream) Read(p []byte) (int, error) {
+	s.signalStart()
+	<-s.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (s *stalledStream) Write(p []byte) (int, error) {
+	s.signalStart()
+	<-s.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (s *stalledStream) Close() error {
+	select {
+	case <-s.closed:
+	default:
+		close(s.closed)
+	}
+	return nil
+}
+
+type stalledClient struct {
+	sshclient.SFTPClient
+	stream *stalledStream
+}
+
+func (c *stalledClient) Create(string) (io.WriteCloser, error) { return c.stream, nil }
+func (c *stalledClient) Open(string) (io.ReadCloser, error)    { return c.stream, nil }
+
+func TestUploadAndDownloadWithContextCancelUnblocksStalledStream(t *testing.T) {
+	t.Run("upload", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		stream := &stalledStream{started: make(chan struct{}), closed: make(chan struct{})}
+		svc, _ := newTestServiceWrapped(t, root, home, false, func(c sshclient.SFTPClient) sshclient.SFTPClient {
+			return &stalledClient{SFTPClient: c, stream: stream}
+		})
+		src := filepath.Join(home, "stall.txt")
+		writeLocal(t, src, "hello")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- svc.UploadWithContext(ctx, "s1", "", src, nil)
+		}()
+		<-stream.started
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("UploadWithContext err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("UploadWithContext did not unblock on context cancellation")
+		}
+	})
+
+	t.Run("download", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		writeLocal(t, filepath.Join(root, "stall.txt"), "hello")
+		stream := &stalledStream{started: make(chan struct{}), closed: make(chan struct{})}
+		svc, _ := newTestServiceWrapped(t, root, home, false, func(c sshclient.SFTPClient) sshclient.SFTPClient {
+			return &stalledClient{SFTPClient: c, stream: stream}
+		})
+		dst := filepath.Join(home, "stall.txt")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- svc.DownloadWithContext(ctx, "s1", "stall.txt", dst, nil)
+		}()
+		<-stream.started
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("DownloadWithContext err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DownloadWithContext did not unblock on context cancellation")
+		}
+		if leftover, _ := filepath.Glob(filepath.Join(home, ".nodeshell-download-*")); len(leftover) != 0 {
+			t.Fatalf("download temp left behind: %v", leftover)
+		}
+	})
+}
+
+type closeErrReader struct {
+	io.Reader
+	closeErr error
+}
+
+func (r *closeErrReader) Close() error { return r.closeErr }
+
+func TestDownloadWithContextCloseErrorAndSizeMismatch(t *testing.T) {
+	t.Run("remote close error", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		writeLocal(t, filepath.Join(root, "data.txt"), "hello")
+		svc, _ := newTestServiceWrapped(t, root, home, false, func(c sshclient.SFTPClient) sshclient.SFTPClient {
+			return &truncatedOpenClient{
+				SFTPClient: c,
+				openReader: func() io.ReadCloser {
+					return &closeErrReader{Reader: strings.NewReader("hello"), closeErr: errors.New("close failed")}
+				},
+			}
+		})
+		dst := filepath.Join(home, "out.txt")
+		if err := svc.DownloadWithContext(context.Background(), "s1", "data.txt", dst, nil); err == nil {
+			t.Fatal("expected DownloadWithContext to surface remoteFile.Close() error")
+		}
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			t.Fatalf("target should not exist on close error: %v", err)
+		}
+		if leftover, _ := filepath.Glob(filepath.Join(home, ".nodeshell-download-*")); len(leftover) != 0 {
+			t.Fatalf("download temp left behind: %v", leftover)
+		}
+	})
+
+	t.Run("size mismatch cleanup", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		writeLocal(t, filepath.Join(root, "data.txt"), "hello world")
+		svc, _ := newTestServiceWrapped(t, root, home, false, func(c sshclient.SFTPClient) sshclient.SFTPClient {
+			return &truncatedOpenClient{
+				SFTPClient: c,
+				openReader: func() io.ReadCloser {
+					return io.NopCloser(strings.NewReader("hi"))
+				},
+			}
+		})
+		dst := filepath.Join(home, "out.txt")
+		if err := svc.DownloadWithContext(context.Background(), "s1", "data.txt", dst, nil); err == nil {
+			t.Fatal("expected DownloadWithContext to fail on size mismatch")
+		}
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			t.Fatalf("target should not exist on size mismatch: %v", err)
+		}
+		if leftover, _ := filepath.Glob(filepath.Join(home, ".nodeshell-download-*")); len(leftover) != 0 {
+			t.Fatalf("download temp left behind: %v", leftover)
+		}
+	})
+}
+
+type deepTreeClient struct {
+	*fakeClient
+}
+
+func (c *deepTreeClient) RealPath(p string) (string, error) { return p, nil }
+func (c *deepTreeClient) ReadDir(p string) ([]os.FileInfo, error) {
+	return []os.FileInfo{fakeInfo{dir: true}}, nil
+}
+
+func TestRemovePathDepthLimit(t *testing.T) {
+	opener := openerFunc(func(string) (sshclient.SFTPClient, error) {
+		return &deepTreeClient{fakeClient: &fakeClient{id: 1}}, nil
+	})
+	svc := New(Deps{Opener: opener, Home: t.TempDir()})
+	err := svc.Remove("s1", "loop")
+	if err == nil {
+		t.Fatal("expected Remove to fail when depth exceeds maxRemoveDepth")
+	}
+	var coded interface{ ErrorCode() string }
+	if !errors.As(err, &coded) || coded.ErrorCode() != apperror.Unknown {
+		t.Fatalf("err = %v, want coded UNKNOWN error", err)
 	}
 }

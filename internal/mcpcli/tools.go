@@ -160,133 +160,172 @@ func (r *Runtime) Call(ctx context.Context, name string, args map[string]any) (a
 // errors and never panic. Business errors keep their stable codes for the
 // server to format, and no message embeds a password or a path.
 func (r *Runtime) CallWith(ctx context.Context, name string, args map[string]any, opts CallOpts) (any, error) {
-	switch name {
-	case "list_hosts":
-		return r.ListHosts()
-	case "list_sessions":
-		return r.ListSessions(), nil
-	case "connect_host":
-		hostID, err := argString(args, "hostId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		password, err := argStringOpt(args, "password")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		acceptHostKey, err := argBoolOpt(args, "acceptHostKey")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		return r.ConnectHost(ctx, hostID, sessions.ConnectOptions{Password: password, AcceptHostKey: acceptHostKey})
-	case "disconnect_session":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		r.DisconnectSession(sessionID)
-		return OkSession{OK: true, SessionID: sessionID}, nil
-	case "run_command":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		command, err := argString(args, "command")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		timeoutMs, err := argTimeoutMs(args)
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		// User-consent only. MCP external mode has nil Auth and skips this
-		// prompt; RunCommand still validates the session, timeout and cancel.
-		if err := r.authorize(ctx, opts, name, sessionID, permission.Truncate(command), ""); err != nil {
-			return nil, err
-		}
-		return r.RunCommand(ctx, sessionID, command, timeoutMs)
-	case "sftp_list":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		remotePath, err := argStringOpt(args, "path")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		chdir, err := argChdir(args)
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		return r.sftpList(ctx, sessionID, remotePath, chdir)
-	case "sftp_read":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		remotePath, err := argString(args, "path")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		return r.SftpRead(ctx, sessionID, remotePath)
-	case "sftp_write":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		remotePath, err := argString(args, "path")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		content, err := argString(args, "content")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		detail := fmt.Sprintf("%d bytes", len(content))
-		if err := r.authorize(ctx, opts, name, sessionID, remotePath, detail); err != nil {
-			return nil, err
-		}
-		// SftpWrite still enforces the remote size cap and session lookup.
-		return r.SftpWrite(ctx, sessionID, remotePath, content)
-	case "sftp_upload":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		localPath, err := argString(args, "localPath")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		remoteName, err := argStringOpt(args, "remoteName")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		if err := r.authorize(ctx, opts, name, sessionID, localPath, remoteName); err != nil {
-			return nil, err
-		}
-		// SftpUpload still rejects paths outside the user home directory.
-		return r.SftpUpload(ctx, sessionID, localPath, remoteName)
-	case "sftp_download":
-		sessionID, err := argString(args, "sessionId")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		remotePath, err := argString(args, "remotePath")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		localPath, err := argString(args, "localPath")
-		if err != nil {
-			return nil, toolArgError(name, err)
-		}
-		if err := r.authorize(ctx, opts, name, sessionID, remotePath, localPath); err != nil {
-			return nil, err
-		}
-		// SftpDownload still rejects paths outside the user home directory.
-		return r.SftpDownload(ctx, sessionID, remotePath, localPath)
-	default:
+	h, ok := toolHandlers[name]
+	if !ok {
 		return nil, &Error{Code: apperror.Unknown, Message: fmt.Sprintf("Unknown tool: %s", name)}
 	}
+	return h(r, ctx, args, opts)
+}
+
+type toolHandler func(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error)
+
+var toolHandlers = map[string]toolHandler{
+	"list_hosts":         handleListHosts,
+	"list_sessions":      handleListSessions,
+	"connect_host":       handleConnectHost,
+	"disconnect_session": handleDisconnectSession,
+	"run_command":        handleRunCommand,
+	"sftp_list":          handleSftpList,
+	"sftp_read":          handleSftpRead,
+	"sftp_write":         handleSftpWrite,
+	"sftp_upload":        handleSftpUpload,
+	"sftp_download":      handleSftpDownload,
+}
+
+func handleListHosts(r *Runtime, _ context.Context, _ map[string]any, _ CallOpts) (any, error) {
+	return r.ListHosts()
+}
+
+func handleListSessions(r *Runtime, _ context.Context, _ map[string]any, _ CallOpts) (any, error) {
+	return r.ListSessions(), nil
+}
+
+func handleConnectHost(r *Runtime, ctx context.Context, args map[string]any, _ CallOpts) (any, error) {
+	const name = "connect_host"
+	hostID, err := argString(args, "hostId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	password, err := argStringOpt(args, "password")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	acceptHostKey, err := argBoolOpt(args, "acceptHostKey")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	return r.ConnectHost(ctx, hostID, sessions.ConnectOptions{Password: password, AcceptHostKey: acceptHostKey})
+}
+
+func handleDisconnectSession(r *Runtime, _ context.Context, args map[string]any, _ CallOpts) (any, error) {
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError("disconnect_session", err)
+	}
+	r.DisconnectSession(sessionID)
+	return OkSession{OK: true, SessionID: sessionID}, nil
+}
+
+func handleRunCommand(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "run_command"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	command, err := argString(args, "command")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	timeoutMs, err := argTimeoutMs(args)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	// User-consent only. MCP external mode has nil Auth and skips this
+	// prompt; RunCommand still validates the session, timeout and cancel.
+	if err := r.authorize(ctx, opts, name, sessionID, permission.Truncate(command), ""); err != nil {
+		return nil, err
+	}
+	return r.RunCommand(ctx, sessionID, command, timeoutMs)
+}
+
+func handleSftpList(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "sftp_list"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	remotePath, err := argStringOpt(args, "path")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	return r.sftpList(ctx, sessionID, remotePath, !opts.NoChdir)
+}
+
+func handleSftpRead(r *Runtime, ctx context.Context, args map[string]any, _ CallOpts) (any, error) {
+	const name = "sftp_read"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	remotePath, err := argString(args, "path")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	return r.SftpRead(ctx, sessionID, remotePath)
+}
+
+func handleSftpWrite(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "sftp_write"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	remotePath, err := argString(args, "path")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	content, err := argString(args, "content")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	detail := fmt.Sprintf("%d bytes", len(content))
+	if err := r.authorize(ctx, opts, name, sessionID, remotePath, detail); err != nil {
+		return nil, err
+	}
+	// SftpWrite still enforces the remote size cap and session lookup.
+	return r.SftpWrite(ctx, sessionID, remotePath, content)
+}
+
+func handleSftpUpload(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "sftp_upload"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	localPath, err := argString(args, "localPath")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	remoteName, err := argStringOpt(args, "remoteName")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if err := r.authorize(ctx, opts, name, sessionID, localPath, remoteName); err != nil {
+		return nil, err
+	}
+	// SftpUpload still rejects paths outside the user home directory.
+	return r.SftpUpload(ctx, sessionID, localPath, remoteName)
+}
+
+func handleSftpDownload(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "sftp_download"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	remotePath, err := argString(args, "remotePath")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	localPath, err := argString(args, "localPath")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if err := r.authorize(ctx, opts, name, sessionID, remotePath, localPath); err != nil {
+		return nil, err
+	}
+	// SftpDownload still rejects paths outside the user home directory.
+	return r.SftpDownload(ctx, sessionID, remotePath, localPath)
 }
 
 // toolArgError wraps an argument-validation failure with the tool name. The
@@ -327,21 +366,6 @@ func argBoolOpt(args map[string]any, key string) (bool, error) {
 	b, ok := v.(bool)
 	if !ok {
 		return false, fmt.Errorf("argument %q must be a boolean", key)
-	}
-	return b, nil
-}
-
-// argChdir reads the unadvertised sftp_list chdir flag. Absent defaults to
-// true (MCP's documented chdir-then-list). The in-app Agent passes false so
-// listing a path does not move the GUI SFTP panel.
-func argChdir(args map[string]any) (bool, error) {
-	v, ok := args["chdir"]
-	if !ok {
-		return true, nil
-	}
-	b, ok := v.(bool)
-	if !ok {
-		return false, fmt.Errorf("argument %q must be a boolean", "chdir")
 	}
 	return b, nil
 }
