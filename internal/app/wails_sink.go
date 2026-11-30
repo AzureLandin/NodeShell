@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -15,11 +16,17 @@ import (
 // not carry the Wails runtime, so the value check mirrors the one runtime
 // itself performs; a cancelled context is not special-cased.
 type wailsSink struct {
-	ctx context.Context
+	ctx    context.Context
+	closed atomic.Bool
+}
+
+// Close marks the sink closed so Emit becomes a no-op during app shutdown.
+func (s *wailsSink) Close() {
+	s.closed.Store(true)
 }
 
 func (s *wailsSink) Emit(event string, payload any) {
-	if s.ctx == nil || s.ctx.Value("events") == nil {
+	if s.closed.Load() || s.ctx == nil || s.ctx.Value("events") == nil {
 		return
 	}
 	runtime.EventsEmit(s.ctx, event, payload)

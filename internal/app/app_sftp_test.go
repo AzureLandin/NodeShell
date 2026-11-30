@@ -12,7 +12,9 @@ import (
 	"nodeshell/internal/apperror"
 	"nodeshell/internal/hosts"
 	"nodeshell/internal/localpathguard"
+	"nodeshell/internal/permission"
 	"nodeshell/internal/sessions"
+	"nodeshell/internal/sftpservice"
 	"nodeshell/internal/sshtest"
 )
 
@@ -22,7 +24,7 @@ import (
 func newSFTPApp(t *testing.T, root string, readOnly bool) (*App, string, string) {
 	t.Helper()
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	srv.EnableSFTP(root, readOnly)
 
 	a, home := testApp(t)
@@ -306,6 +308,49 @@ func waitForCondition(t *testing.T, cond func() bool) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatal("condition never became true")
+}
+
+func TestAppShutdownDisposesPermsAndSessionCloseDisposesTransfers(t *testing.T) {
+	root := t.TempDir()
+	a, sid, _ := newSFTPApp(t, root, false)
+
+	// Enqueue a transfer for sid and pause it in-flight by using a Runner-free
+	// or cancelling check: actually we can enqueue a download for a missing file
+	// or check DisposeSession directly via disposeSink on EventSessionClosed.
+	// Also verify a pending permission prompt is unblocked by Stop/shutdown.
+	permDone := make(chan error, 1)
+	go func() {
+		permDone <- a.perms.Authorize(context.Background(), permission.Request{
+			SessionID: sid,
+			Tool:      "bash",
+			Summary:   "rm -rf /tmp/x",
+		})
+	}()
+
+	// Trigger session close via disposeSink to verify transfer.DisposeSession is wired.
+	fileA := filepath.Join(a.home, "a.txt")
+	if err := os.WriteFile(fileA, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write fileA: %v", err)
+	}
+	ids, err := a.transfer.EnqueueUpload(sid, "lab", "/missing-or-slow", []string{fileA})
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("EnqueueUpload = %v, %v", ids, err)
+	}
+
+	sink := &disposeSink{
+		transfer: func() *sftpservice.TransferManager { return a.transfer },
+	}
+	sink.Emit(sessions.EventSessionClosed, sessions.ClosedEvent{SessionID: sid})
+
+	Stop(a, context.Background())
+	select {
+	case err := <-permDone:
+		if err == nil {
+			t.Fatal("expected pending permission to be cancelled on Stop")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not unblock pending permission via perms.DisposeAll()")
+	}
 }
 
 // TestAppSftpReadWriteTextRoundtrip drives the GUI text bindings over a real

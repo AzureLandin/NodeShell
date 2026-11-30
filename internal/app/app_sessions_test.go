@@ -52,7 +52,7 @@ func TestSessionsConnectUnknownHost(t *testing.T) {
 // write (echo round-trip) and disconnect.
 func TestSessionsConnectAndDisconnectIntegration(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	host, port := splitAddr(t, srv.Addr)
 
 	a, _ := testApp(t)
@@ -95,7 +95,7 @@ func TestSessionsConnectAndDisconnectIntegration(t *testing.T) {
 // quietly; a write afterwards is SESSION_NOT_FOUND.
 func TestSessionsShutdownDisposes(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	host, port := splitAddr(t, srv.Addr)
 
 	a, _ := testApp(t)

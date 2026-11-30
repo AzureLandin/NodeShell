@@ -127,13 +127,13 @@ func waitCount(t *testing.T, s *monCountSink, n int, what string) {
 // the exec channel down) is a barrier, not a timing window.
 func TestMonitorBindingPollsRealSession(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	var execCount atomic.Int64
 	var execMu sync.Mutex
 	var execCommands []string
 	execClosed := make(chan struct{})
 	var closeOnce sync.Once
-	srv.OnExec = func(ch ssh.Channel, reqs <-chan *ssh.Request, command string) {
+	srv.SetOnExec(func(ch ssh.Channel, reqs <-chan *ssh.Request, command string) {
 		execMu.Lock()
 		execCount.Add(1)
 		execCommands = append(execCommands, command)
@@ -145,7 +145,7 @@ func TestMonitorBindingPollsRealSession(t *testing.T) {
 		}
 		closeOnce.Do(func() { close(execClosed) })
 		_ = ch.Close()
-	}
+	})
 	host, port := splitAddr(t, srv.Addr)
 
 	a, _ := testApp(t)
