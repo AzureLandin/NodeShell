@@ -235,11 +235,20 @@ func TestDeleteProviderRollsBackKeyringOnSettingsWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Make the data directory read-only so settings.Set cannot create its temp file.
-	if err := os.Chmod(dir, 0o500); err != nil {
+	// Block atomicfile writes cross-platform: read-only target blocks
+	// MoveFileEx on Windows, and read-only dir blocks CreateTemp on POSIX.
+	settingsPath := filepath.Join(dir, "settings.json")
+	if err := os.Chmod(settingsPath, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := os.Chmod(dir, 0o500); err != nil {
+		_ = os.Chmod(settingsPath, 0o600)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(settingsPath, 0o600)
+	})
 
 	if _, err := svc.DeleteProvider(id); err == nil {
 		t.Fatal("DeleteProvider must fail when settings.json cannot be written")
@@ -247,6 +256,7 @@ func TestDeleteProviderRollsBackKeyringOnSettingsWriteFailure(t *testing.T) {
 
 	// Restore permissions and verify the key was rolled back into the keyring.
 	_ = os.Chmod(dir, 0o700)
+	_ = os.Chmod(settingsPath, 0o600)
 	if got := keys.snapshot()[credentials.ServiceName+":"+KeyAccountFor(id)]; got != "sk-keep-me" {
 		t.Fatalf("rolled-back key = %q, want sk-keep-me", got)
 	}

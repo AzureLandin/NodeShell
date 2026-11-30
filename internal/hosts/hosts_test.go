@@ -325,15 +325,22 @@ func TestConcurrentCreateListNoRaceOrLostUpdates(t *testing.T) {
 	}
 }
 
-// makeDirReadOnly blocks any new file (atomicfile's temp file) in dir while
-// leaving the existing hosts.json intact, so a failed write can be observed
-// without destroying the last good file.
-func makeDirReadOnly(t *testing.T, dir string) {
+// makeDirReadOnly blocks atomicfile writes cross-platform while leaving the
+// existing hosts.json intact: 0444 on the target file blocks MoveFileEx on
+// Windows, and 0500 on the directory blocks CreateTemp on POSIX.
+func makeDirReadOnly(t *testing.T, dir, targetFile string) {
 	t.Helper()
+	if err := os.Chmod(targetFile, 0o444); err != nil {
+		t.Fatalf("chmod target read-only: %v", err)
+	}
 	if err := os.Chmod(dir, 0o500); err != nil {
+		_ = os.Chmod(targetFile, 0o600)
 		t.Fatalf("chmod read-only: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(targetFile, 0o600)
+	})
 }
 
 func requireWriteFailure(t *testing.T, op string, err error) {
@@ -384,7 +391,7 @@ func TestFailedWritesLeaveCacheAndDiskUnchanged(t *testing.T) {
 		}
 	}
 
-	makeDirReadOnly(t, dir)
+	makeDirReadOnly(t, dir, path)
 	if _, err := store.Create(HostInput{Name: "extra", Host: "h", Port: 22, Username: "u", AuthMethod: "password"}); err == nil {
 		t.Fatal("Create succeeded despite an unwritable directory")
 	} else {
@@ -409,6 +416,9 @@ func TestFailedWritesLeaveCacheAndDiskUnchanged(t *testing.T) {
 	// Once the directory is writable again, the same operations commit.
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatalf("chmod writable: %v", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod target writable: %v", err)
 	}
 	updated, err := store.Update(seed.Id, Patch{Name: strp("prod")})
 	if err != nil {

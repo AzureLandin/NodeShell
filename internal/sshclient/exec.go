@@ -93,7 +93,6 @@ func (s *Session) runExec(ctx context.Context, command string) execResult {
 		case stderrErr = <-stderrCh:
 			haveStderr = true
 		case <-ctx.Done():
-			_ = sshSess.Signal(ssh.SIGTERM)
 			_ = sshSess.Close()
 			return execResult{err: codedExecCtxError(ctx)}
 		}

@@ -551,6 +551,7 @@ func DefaultShell(ch ssh.Channel, reqs <-chan *ssh.Request) {
 // stdin to stdout, then closes exited and exits 0. Both requests carry the
 // size as width(cols) then height(rows) per RFC 4254 §6.2/§6.7.
 func SizeShell(sizes chan<- [2]int, exited chan<- struct{}) func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	var exitOnce sync.Once
 	return func(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		var rows, cols int
 		send := func() {
@@ -585,7 +586,7 @@ func SizeShell(sizes chan<- [2]int, exited chan<- struct{}) func(ch ssh.Channel,
 			}
 		}()
 		_, _ = io.Copy(ch, ch)
-		close(exited)
+		exitOnce.Do(func() { close(exited) })
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		_ = ch.Close()
 	}
@@ -595,6 +596,7 @@ func SizeShell(sizes chan<- [2]int, exited chan<- struct{}) func(ch ssh.Channel,
 // terminal string into terms, echoes stdin to stdout, then closes exited and
 // exits 0.
 func TermShell(terms chan<- string, exited chan<- struct{}) func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	var exitOnce sync.Once
 	return func(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		go func() {
 			for req := range reqs {
@@ -613,7 +615,7 @@ func TermShell(terms chan<- string, exited chan<- struct{}) func(ch ssh.Channel,
 			}
 		}()
 		_, _ = io.Copy(ch, ch)
-		close(exited)
+		exitOnce.Do(func() { close(exited) })
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		_ = ch.Close()
 	}
