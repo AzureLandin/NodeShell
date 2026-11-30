@@ -109,6 +109,8 @@ type Gate interface {
 }
 
 // Emitter is the event seam ChannelGate uses; production is the Wails sink.
+// Emit must be synchronous and must not call back into the gate: prompt and
+// closure events are emitted under the gate's event-order lock.
 type Emitter interface {
 	Emit(event string, payload any)
 }
@@ -125,17 +127,32 @@ type ServiceDeps struct {
 
 // Service applies the persisted policy, a per-session allowlist, and the
 // inner Gate. Nil Gate with policy "ask" allows (tests / headless).
+//
+// Session-lifetime guard: an allow-session answer can arrive after the session
+// was forgotten (ForgetSession) because Authorize is still blocked in Ask.
+// sessGen is bumped by ForgetSession and captured before each Ask, so a grant
+// decided for the old connection can never repopulate a cache the session
+// close already cleared. disposed refuses late grants after shutdown for the
+// same reason. Memory cost is one uint64 per forgotten session id, which is
+// negligible and cannot be freed safely (a closed id may still have waiters).
 type Service struct {
 	gate   Gate
 	policy PolicyFunc
 
-	mu      sync.Mutex
-	allowed map[string]bool
+	mu       sync.Mutex
+	allowed  map[string]bool
+	sessGen  map[string]uint64
+	disposed bool
 }
 
 // NewService builds a Service.
 func NewService(d ServiceDeps) *Service {
-	return &Service{gate: d.Gate, policy: d.Policy, allowed: map[string]bool{}}
+	return &Service{
+		gate:    d.Gate,
+		policy:  d.Policy,
+		allowed: map[string]bool{},
+		sessGen: map[string]uint64{},
+	}
 }
 
 // Sensitive reports whether the named tool may change the remote host or
@@ -230,6 +247,9 @@ func (s *Service) Authorize(ctx context.Context, req Request) error {
 	if s.gate == nil {
 		return nil
 	}
+	// Capture the session lifetime before asking: an answer that arrives
+	// after ForgetSession must not recreate the grant it just cleared.
+	grantGen := s.sessionGeneration(req.SessionID)
 	d, err := s.gate.Ask(ctx, req)
 	if err != nil {
 		// Cancellation penetrates: session close, shutdown, or ctx
@@ -246,7 +266,7 @@ func (s *Service) Authorize(ctx context.Context, req Request) error {
 		return nil
 	case DecisionAllowSession:
 		if req.SessionID != "" {
-			s.remember(req.SessionID, req.Tool)
+			s.remember(req.SessionID, req.Tool, grantGen)
 		}
 		return nil
 	default:
@@ -271,9 +291,24 @@ func (s *Service) remembered(sessionID, tool string) bool {
 	return s.allowed[allowKey(sessionID, tool)]
 }
 
-func (s *Service) remember(sessionID, tool string) {
+// sessionGeneration snapshots the session's grant generation. Callers pass it
+// back to remember so a stale answer is rejected instead of cached.
+func (s *Service) sessionGeneration(sessionID string) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sessGen[sessionID]
+}
+
+// remember stores an allow-session grant unless the session was forgotten (or
+// the service disposed) while the user was answering. The generation check
+// keeps the grant cache consistent with the session lifetime: a reused id is
+// a different connection and must ask again.
+func (s *Service) remember(sessionID, tool string, gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disposed || s.sessGen[sessionID] != gen {
+		return
+	}
 	s.allowed[allowKey(sessionID, tool)] = true
 }
 
@@ -291,6 +326,8 @@ func (s *Service) ForgetSession(sessionID string) {
 			delete(s.allowed, k)
 		}
 	}
+	// Invalidate answers still in flight for the old connection.
+	s.sessGen[sessionID]++
 	gate := s.gate
 	s.mu.Unlock()
 	if c, ok := gate.(interface{ CancelSession(string) }); ok {
@@ -299,13 +336,14 @@ func (s *Service) ForgetSession(sessionID string) {
 }
 
 // DisposeAll drops every grant and cancels every pending ask (process
-// shutdown).
+// shutdown). Late allow-session answers are refused afterwards.
 func (s *Service) DisposeAll() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.allowed = map[string]bool{}
+	s.disposed = true
 	gate := s.gate
 	s.mu.Unlock()
 	if d, ok := gate.(interface{ DisposeAll() }); ok {

@@ -50,9 +50,21 @@ type pendingAsk struct {
 //     waiter with a CANCELLED error and emit EventClosed per id; the backend
 //     session/timeout policy owns that termination, the frontend only stops
 //     observing.
+//
+// Event ordering invariant: every EventAsk/EventClosed emission is serialized
+// by emitMu, and Ask re-checks under mu that its entry is still pending before
+// emitting EventAsk while holding emitMu. A resolver (CancelSession,
+// DisposeAll, ctx-cancel teardown) therefore cannot publish EventClosed before
+// the matching EventAsk: either the ask is still pending and Ask completes its
+// emission first, or it was already resolved and Ask emits nothing at all
+// (the resolver's EventClosed is the only event for that id). Lock order is
+// emitMu -> mu; no path holds mu while acquiring emitMu.
 type ChannelGate struct {
 	emit   Emitter
 	nextID func() string
+
+	// emitMu orders prompt and closure events for the renderer.
+	emitMu sync.Mutex
 
 	mu       sync.Mutex
 	pending  map[string]*pendingAsk
@@ -102,10 +114,33 @@ func (g *ChannelGate) Ask(ctx context.Context, req Request) (Decision, error) {
 		return DecisionDeny, cancelErr("Permission cancelled", err)
 	}
 	id, p, isNew, emitReq := g.joinOrCreate(req)
-	if isNew && g.emit != nil {
-		g.emit.Emit(EventAsk, emitReq)
+	if isNew {
+		g.emitAskIfPending(id, p, emitReq)
 	}
 	return g.wait(ctx, id, p)
+}
+
+// emitAskIfPending publishes EventAsk only if the ask is still unresolved.
+//
+// Ordering proof: emitMu is held across the pending re-check and the emit, and
+// every EventClosed goes through emitMu too. If a resolver finished the entry
+// before this call (its Closed already emitted, or it is queued on emitMu),
+// the re-check sees result != nil and no EventAsk is emitted — the renderer
+// only ever observes Closed for that id, never Closed-before-Ask. Otherwise
+// this EventAsk is fully delivered before any subsequent Closed can be.
+func (g *ChannelGate) emitAskIfPending(id string, p *pendingAsk, req Request) {
+	if g.emit == nil || id == "" {
+		return
+	}
+	g.emitMu.Lock()
+	defer g.emitMu.Unlock()
+	g.mu.Lock()
+	live := p.result == nil && g.pending[id] == p
+	g.mu.Unlock()
+	if !live {
+		return
+	}
+	g.emit.Emit(EventAsk, req)
 }
 
 // joinOrCreate registers req or joins the pending ask with the same dedup
@@ -198,7 +233,9 @@ func (g *ChannelGate) wait(ctx context.Context, id string, p *pendingAsk) (Decis
 	}
 	g.mu.Unlock()
 	if id != "" && g.emit != nil {
+		g.emitMu.Lock()
 		g.emit.Emit(EventClosed, ClosedEvent{ID: id})
+		g.emitMu.Unlock()
 	}
 	return DecisionDeny, cancelErr("Permission cancelled", cause)
 }
@@ -330,9 +367,11 @@ func (g *ChannelGate) headLocked() string {
 }
 
 func (g *ChannelGate) emitClosed(ids []string) {
-	if g.emit == nil {
+	if g.emit == nil || len(ids) == 0 {
 		return
 	}
+	g.emitMu.Lock()
+	defer g.emitMu.Unlock()
 	for _, id := range ids {
 		g.emit.Emit(EventClosed, ClosedEvent{ID: id})
 	}

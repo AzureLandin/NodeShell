@@ -325,6 +325,103 @@ func TestConcurrentCreateListNoRaceOrLostUpdates(t *testing.T) {
 	}
 }
 
+// makeDirReadOnly blocks any new file (atomicfile's temp file) in dir while
+// leaving the existing hosts.json intact, so a failed write can be observed
+// without destroying the last good file.
+func makeDirReadOnly(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+}
+
+func requireWriteFailure(t *testing.T, op string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s succeeded despite an unwritable directory", op)
+	}
+	var e *Error
+	if !asError(err, &e) || e.Code != "CONFIG_WRITE_FAILED" {
+		t.Fatalf("%s error = %v, want CONFIG_WRITE_FAILED", op, err)
+	}
+}
+
+// A failed disk write must leave the in-memory cache at the previous version
+// (never a host that only exists in memory) and must not corrupt the file.
+func TestFailedWritesLeaveCacheAndDiskUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	store := New(dir)
+	seed, err := store.Create(HostInput{Name: "lab", Host: "h", Port: 22, Username: "u", AuthMethod: "password"})
+	if err != nil {
+		t.Fatalf("seed Create: %v", err)
+	}
+	path := filepath.Join(dir, "hosts.json")
+	readDisk := func() hostsFile {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read persisted file: %v", err)
+		}
+		var file hostsFile
+		if err := json.Unmarshal(raw, &file); err != nil {
+			t.Fatalf("persisted file is no longer parseable: %v (%q)", err, raw)
+		}
+		return file
+	}
+	assertUnchanged := func(op string) {
+		t.Helper()
+		got, err := store.List()
+		if err != nil {
+			t.Fatalf("%s: List: %v", op, err)
+		}
+		if len(got) != 1 || got[0].Id != seed.Id || got[0].Name != "lab" {
+			t.Fatalf("%s: cache = %+v, want only the seeded host", op, got)
+		}
+		disk := readDisk()
+		if len(disk.Hosts) != 1 || disk.Hosts[0].Id != seed.Id || disk.Hosts[0].Name != "lab" {
+			t.Fatalf("%s: disk = %+v, want only the seeded host", op, disk.Hosts)
+		}
+	}
+
+	makeDirReadOnly(t, dir)
+	if _, err := store.Create(HostInput{Name: "extra", Host: "h", Port: 22, Username: "u", AuthMethod: "password"}); err == nil {
+		t.Fatal("Create succeeded despite an unwritable directory")
+	} else {
+		requireWriteFailure(t, "Create", err)
+	}
+	assertUnchanged("Create")
+
+	if _, err := store.Update(seed.Id, Patch{Name: strp("prod")}); err == nil {
+		t.Fatal("Update succeeded despite an unwritable directory")
+	} else {
+		requireWriteFailure(t, "Update", err)
+	}
+	assertUnchanged("Update")
+
+	if err := store.Remove(seed.Id); err == nil {
+		t.Fatal("Remove succeeded despite an unwritable directory")
+	} else {
+		requireWriteFailure(t, "Remove", err)
+	}
+	assertUnchanged("Remove")
+
+	// Once the directory is writable again, the same operations commit.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod writable: %v", err)
+	}
+	updated, err := store.Update(seed.Id, Patch{Name: strp("prod")})
+	if err != nil {
+		t.Fatalf("Update after recovery: %v", err)
+	}
+	if updated.Name != "prod" {
+		t.Fatalf("recovered update = %+v, want name prod", updated)
+	}
+	if disk := readDisk(); len(disk.Hosts) != 1 || disk.Hosts[0].Name != "prod" {
+		t.Fatalf("recovered disk = %+v, want the committed update", disk.Hosts)
+	}
+}
+
 func strp(s string) *string { return &s }
 func intp(i int) *int       { return &i }
 func asError(err error, out **Error) bool {
