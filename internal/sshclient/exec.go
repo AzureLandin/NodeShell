@@ -35,6 +35,9 @@ func (s *Session) Exec(ctx context.Context, command string, timeout time.Duratio
 	if closed {
 		return "", &Error{Code: apperror.Unknown, Message: "Session is closed"}
 	}
+	if ctx.Err() != nil {
+		return "", codedExecCtxError(ctx)
+	}
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res := s.runExec(execCtx, command)
@@ -90,13 +93,20 @@ func (s *Session) runExec(ctx context.Context, command string) execResult {
 		case stderrErr = <-stderrCh:
 			haveStderr = true
 		case <-ctx.Done():
+			_ = sshSess.Signal(ssh.SIGTERM)
 			_ = sshSess.Close()
-			return execResult{err: codedCtxError(ctx)}
+			return execResult{err: codedExecCtxError(ctx)}
 		}
 		if haveRun && haveStdout && haveStderr {
 			break
 		}
 	}
+	return classifyExecOutcome(runErr, stdoutRes, stderrErr)
+}
+
+// classifyExecOutcome maps the settled exec streams and exit error into a
+// single execResult.
+func classifyExecOutcome(runErr error, stdoutRes cappedResult, stderrErr error) execResult {
 	if stdoutRes.err != nil {
 		return execResult{err: mapExecError(stdoutRes.err)}
 	}
@@ -125,6 +135,9 @@ func (s *Session) runExec(ctx context.Context, command string) execResult {
 // NewSession share a lifetime: if NewSession never returns, both are
 // released when the connection closes. Exec never waits on them.
 func openExecSession(ctx context.Context, client *ssh.Client) (*ssh.Session, error) {
+	if ctx.Err() != nil {
+		return nil, codedExecCtxError(ctx)
+	}
 	type result struct {
 		sess *ssh.Session
 		err  error
@@ -146,7 +159,7 @@ func openExecSession(ctx context.Context, client *ssh.Client) (*ssh.Session, err
 				_ = res.sess.Close()
 			}
 		}()
-		return nil, codedCtxError(ctx)
+		return nil, codedExecCtxError(ctx)
 	case res := <-ch:
 		if res.err != nil {
 			return nil, mapExecError(res.err)
@@ -155,12 +168,9 @@ func openExecSession(ctx context.Context, client *ssh.Client) (*ssh.Session, err
 	}
 }
 
-// codedCtxError maps a context outcome to a coded exec error.
-func codedCtxError(ctx context.Context) error {
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return &Error{Code: apperror.Cancelled, Message: "Command cancelled"}
-	}
-	return &Error{Code: apperror.Timeout, Message: "Command timed out"}
+// codedExecCtxError maps a context outcome to a coded exec error.
+func codedExecCtxError(ctx context.Context) error {
+	return codedCtxError(ctx, "Command cancelled", "Command timed out")
 }
 
 // cappedResult is the outcome of reading a stream up to its cap.

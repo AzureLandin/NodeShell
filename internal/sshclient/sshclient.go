@@ -32,6 +32,14 @@ const (
 	// DefaultCols / DefaultRows are the initial PTY size.
 	DefaultCols = 80
 	DefaultRows = 24
+	// DefaultKeepAliveInterval is the default interval between application-level
+	// SSH keepalive probes.
+	DefaultKeepAliveInterval = 30 * time.Second
+	// DefaultKeepAliveTimeout is the default timeout for each keepalive reply.
+	DefaultKeepAliveTimeout = 10 * time.Second
+	// DefaultKeepAliveMaxMissed is the default consecutive miss threshold
+	// before tearing down a half-open session.
+	DefaultKeepAliveMaxMissed = 3
 )
 
 // Dialer is the TCP dial seam. The production default is
@@ -68,6 +76,14 @@ type Options struct {
 	// Deadline caps the whole dial+handshake. Zero uses HardDeadline (10.5s);
 	// tests shorten it.
 	Deadline time.Duration
+	// KeepAliveInterval configures application-level keepalive@openssh.com
+	// probes. Zero defaults to 30s; negative values disable keepalive.
+	KeepAliveInterval time.Duration
+	// KeepAliveTimeout caps each keepalive probe reply. Zero defaults to 10s.
+	KeepAliveTimeout time.Duration
+	// KeepAliveMaxMissed is the number of consecutive keepalive timeouts or
+	// errors before closing the session. Zero or negative defaults to 3.
+	KeepAliveMaxMissed int
 }
 
 // Session is an established interactive SSH session with a PTY and shell.
@@ -81,8 +97,10 @@ type Session struct {
 	stderr      io.Reader
 	fingerprint string
 
-	mu     sync.Mutex
-	closed bool
+	mu            sync.Mutex
+	closed        bool
+	stopKeepAlive chan struct{}
+	stopOnce      sync.Once
 }
 
 // Connect establishes an SSH connection: TCP dial, host-key verification
@@ -131,36 +149,15 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	// remaining defaults (ciphers, KEX, MACs, random source).
 	config.Config.SetDefaults()
 
-	type handshakeResult struct {
-		client *ssh.Client
-		err    error
-	}
-	result := make(chan handshakeResult, 1)
-	go func() {
+	client, err := runAbortable(ctx, func() { _ = conn.Close() }, func() (*ssh.Client, error) {
 		sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
 		if err != nil {
-			result <- handshakeResult{err: err}
-			return
+			return nil, err
 		}
-		result <- handshakeResult{client: ssh.NewClient(sshConn, chans, reqs)}
-	}()
-
-	var client *ssh.Client
-	select {
-	case <-ctx.Done():
-		// Closing the raw connection unblocks the in-flight handshake; the
-		// library has no context-aware entry point.
-		_ = conn.Close()
-		<-result // let the handshake goroutine finish
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
-		}
-		return nil, &Error{Code: apperror.Timeout, Message: "Connection timed out"}
-	case res := <-result:
-		if res.err != nil {
-			return nil, mapHandshakeError(ctx, res.err)
-		}
-		client = res.client
+		return ssh.NewClient(sshConn, chans, reqs), nil
+	})
+	if err != nil {
+		return nil, mapHandshakeError(ctx, err)
 	}
 
 	cols, rows := opts.Cols, opts.Rows
@@ -174,33 +171,39 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	// goroutine so a stalled NewSession/RequestPty is aborted for real by
 	// closing the client (x/crypto has no context-aware entry points), then
 	// the goroutine is joined so nothing leaks.
-	type shellResult struct {
-		sess *Session
-		err  error
-	}
-	shellRes := make(chan shellResult, 1)
-	go func() {
-		sess, err := openShell(client, cols, rows)
-		shellRes <- shellResult{sess, err}
-	}()
-	var sess *Session
-	select {
-	case <-ctx.Done():
+	sess, err := runAbortable(ctx, func() { _ = client.Close() }, func() (*Session, error) {
+		return openShell(client, cols, rows)
+	})
+	if err != nil {
 		_ = client.Close()
-		<-shellRes // join the openShell goroutine
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
-		}
-		return nil, &Error{Code: apperror.Timeout, Message: "Connection timed out"}
-	case res := <-shellRes:
-		if res.err != nil {
-			_ = client.Close()
-			return nil, res.err
-		}
-		sess = res.sess
+		return nil, err
 	}
 	sess.fingerprint = acceptedFingerprint
+	sess.startKeepAlive(opts.KeepAliveInterval, opts.KeepAliveTimeout, opts.KeepAliveMaxMissed)
 	return sess, nil
+}
+
+// runAbortable runs fn in a goroutine and aborts it via abort if ctx settles
+// first, joining the goroutine before returning so nothing leaks.
+func runAbortable[T any](ctx context.Context, abort func(), fn func() (T, error)) (T, error) {
+	type result struct {
+		val T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		val, err := fn()
+		ch <- result{val: val, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		abort()
+		<-ch
+		var zero T
+		return zero, codedCtxError(ctx, "Connection cancelled", "Connection timed out")
+	case res := <-ch:
+		return res.val, res.err
+	}
 }
 
 // openShell requests the PTY and starts the interactive shell. Both stdout
@@ -271,8 +274,73 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.stopKeepAlive != nil {
+		s.stopOnce.Do(func() { close(s.stopKeepAlive) })
+	}
 	s.mu.Unlock()
 	return s.client.Close()
+}
+
+func (s *Session) startKeepAlive(interval, timeout time.Duration, maxMissed int) {
+	if interval < 0 {
+		return
+	}
+	if interval == 0 {
+		interval = DefaultKeepAliveInterval
+	}
+	if timeout <= 0 {
+		timeout = DefaultKeepAliveTimeout
+	}
+	if maxMissed <= 0 {
+		maxMissed = DefaultKeepAliveMaxMissed
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.stopKeepAlive = make(chan struct{})
+	s.mu.Unlock()
+	go s.keepAliveLoop(interval, timeout, maxMissed)
+}
+
+func (s *Session) keepAliveLoop(interval, timeout time.Duration, maxMissed int) {
+	missed := 0
+	for {
+		timer := time.NewTimer(interval)
+		select {
+		case <-s.stopKeepAlive:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := s.client.SendRequest("keepalive@openssh.com", true, nil)
+			errCh <- err
+		}()
+
+		probeTimer := time.NewTimer(timeout)
+		select {
+		case <-s.stopKeepAlive:
+			probeTimer.Stop()
+			return
+		case err := <-errCh:
+			probeTimer.Stop()
+			if err == nil {
+				missed = 0
+				continue
+			}
+		case <-probeTimer.C:
+		}
+
+		missed++
+		if missed >= maxMissed {
+			_ = s.Close()
+			return
+		}
+	}
 }
 
 // Stdout returns the PTY stdout stream.

@@ -92,7 +92,9 @@ type Error struct {
 func (e *Error) Error() string     { return e.Message }
 func (e *Error) ErrorCode() string { return e.Code }
 
-// ErrDenied is the stable failure for a rejected or cancelled ask.
+// ErrDenied is the stable failure for a rejected ask. Cancelled asks
+// (ctx done, session close, shutdown) report a CANCELLED coded error instead
+// so the caller can tell a stop from a deny; see ChannelGate.
 var ErrDenied = &Error{Code: apperror.PermissionDenied, Message: "Permission denied"}
 
 // Authorizer is the surface agent and MCP call before a sensitive tool runs.
@@ -230,6 +232,13 @@ func (s *Service) Authorize(ctx context.Context, req Request) error {
 	}
 	d, err := s.gate.Ask(ctx, req)
 	if err != nil {
+		// Cancellation penetrates: session close, shutdown, or ctx
+		// done surfaces a CANCELLED coded error instead of collapsing
+		// to a deny, so the tool caller can tell a stop from a refusal.
+		// Backend session/timeout policy owns that termination.
+		if apperror.CodeOf(err) == apperror.Cancelled {
+			return err
+		}
 		return ErrDenied
 	}
 	switch d {

@@ -71,15 +71,21 @@ type hostsFile struct {
 	Hosts []HostConfig `json:"hosts"`
 }
 
-// Store serves hosts from an in-memory cache after the first read and
-// persists every mutation through the atomic writer.
+// Store serves hosts from an in-memory immutable snapshot after the first
+// read and persists every mutation through the atomic writer.
 //
-// Concurrency: each read-modify-write transaction (Create/Update/Remove)
-// holds the exclusive lock for its whole duration, so two writers can never
-// read the same cache and clobber each other (which also made concurrent
-// os.Rename calls collide on Windows with "Access is denied"). Reads copy
-// under the shared lock; the first load runs under the exclusive lock so the
-// cache pointer is published safely.
+// Copy-on-write: the cached *hostsFile is never mutated in place. Every
+// write builds a fresh slice and swaps the cache pointer under the exclusive
+// lock, so a List/GetByID snapshot taken before the write keeps its own
+// backing array and is unaffected by later mutations. Reads copy under the
+// shared lock; the first load runs under the exclusive lock so the cache
+// pointer is published safely.
+//
+// Secrets invariant (mirrors HostForm semantics): HostConfig/HostInput carry
+// no password, API key, or other secret field — passwords default to empty,
+// survive only in the OS keyring via the credentials package, and failed
+// drafts stay retryable without ever entering the cache. See the
+// TestNoSecrets* tests enforcing this.
 type Store struct {
 	path  string
 	mu    sync.RWMutex
@@ -91,7 +97,8 @@ func New(dir string) *Store {
 	return &Store{path: filepath.Join(dir, "hosts.json")}
 }
 
-// List returns a copy of all hosts.
+// List returns an immutable snapshot copy of all hosts: mutating the
+// returned slice or its elements never affects the cache or a later List.
 func (s *Store) List() ([]HostConfig, error) {
 	if err := s.ensureLoaded(); err != nil {
 		return nil, err
@@ -120,7 +127,8 @@ func (s *Store) GetByID(id string) (HostConfig, bool, error) {
 	return HostConfig{}, false, nil
 }
 
-// Create appends a new host with a generated UUID id and persists it.
+// Create appends a new host with a generated UUID id, swaps in a fresh
+// copy-on-write snapshot, and persists it.
 func (s *Store) Create(input HostInput) (HostConfig, error) {
 	if err := s.ensureLoaded(); err != nil {
 		return HostConfig{}, err
@@ -138,7 +146,10 @@ func (s *Store) Create(input HostInput) (HostConfig, error) {
 		CredentialsPrompted: input.CredentialsPrompted,
 		CredentialsSaved:    input.CredentialsSaved,
 	}
-	s.cache.Hosts = append(s.cache.Hosts, host)
+	next := make([]HostConfig, len(s.cache.Hosts)+1)
+	copy(next, s.cache.Hosts)
+	next[len(s.cache.Hosts)] = host
+	s.cache = &hostsFile{Hosts: next}
 	if err := s.writeLocked(); err != nil {
 		return HostConfig{}, err
 	}
@@ -162,30 +173,34 @@ func (s *Store) Update(id string, patch Patch) (HostConfig, error) {
 	if idx < 0 {
 		return HostConfig{}, &Error{Code: apperror.Unknown, Message: fmt.Sprintf("Host not found: %s", id)}
 	}
-	updated := s.cache.Hosts[idx]
-	updated.Id = id
+	next := make([]HostConfig, len(s.cache.Hosts))
+	copy(next, s.cache.Hosts)
+	updated := next[idx]
 	applyPatch(&updated, patch)
-	s.cache.Hosts[idx] = updated
+	next[idx] = updated
+	s.cache = &hostsFile{Hosts: next}
 	if err := s.writeLocked(); err != nil {
 		return HostConfig{}, err
 	}
 	return updated, nil
 }
 
-// Remove deletes the host with the given id.
+// Remove deletes the host with the given id via a fresh copy-on-write
+// snapshot (never the [:0] in-place filter, which would alias the backing
+// array a live snapshot may still reference).
 func (s *Store) Remove(id string) error {
 	if err := s.ensureLoaded(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	kept := s.cache.Hosts[:0]
+	next := make([]HostConfig, 0, len(s.cache.Hosts))
 	for _, h := range s.cache.Hosts {
 		if h.Id != id {
-			kept = append(kept, h)
+			next = append(next, h)
 		}
 	}
-	s.cache.Hosts = kept
+	s.cache = &hostsFile{Hosts: next}
 	return s.writeLocked()
 }
 

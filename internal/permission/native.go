@@ -4,7 +4,19 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"nodeshell/internal/apperror"
 )
+
+func cancelWrap(cause error) error {
+	if cause == nil {
+		cause = context.Canceled
+	}
+	// Generic message: never echo command, path, or host into an error that
+	// may surface in a tool result. errors.Is still matches the ctx cause
+	// while apperror.CodeOf reports CANCELLED.
+	return apperror.Wrap(apperror.Cancelled, "Permission cancelled", cause)
+}
 
 // PromptFunc is the native-dialog seam. Production uses platformPrompt
 // (MessageBox / osascript / zenity); tests inject a fake so a `go test`
@@ -19,11 +31,11 @@ type NativeGate struct {
 }
 
 // Ask runs the native dialog. ctx cancellation cannot dismiss MessageBox /
-// osascript, but a cancelled ctx still fails closed if it wins the race
-// after the dialog returns.
+// osascript, but a cancelled ctx still fails closed with a CANCELLED coded
+// error if it wins the race after the dialog returns.
 func (g *NativeGate) Ask(ctx context.Context, req Request) (Decision, error) {
 	if err := ctx.Err(); err != nil {
-		return DecisionDeny, err
+		return DecisionDeny, cancelWrap(err)
 	}
 	prompt := g.Prompt
 	if prompt == nil {
@@ -34,14 +46,14 @@ func (g *NativeGate) Ask(ctx context.Context, req Request) (Decision, error) {
 	select {
 	case d := <-done:
 		if err := ctx.Err(); err != nil {
-			return DecisionDeny, err
+			return DecisionDeny, cancelWrap(err)
 		}
 		if d == DecisionAllowOnce || d == DecisionAllowSession {
 			return d, nil
 		}
 		return DecisionDeny, nil
 	case <-ctx.Done():
-		return DecisionDeny, ctx.Err()
+		return DecisionDeny, cancelWrap(ctx.Err())
 	}
 }
 

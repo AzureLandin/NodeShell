@@ -65,13 +65,19 @@ func errnoIs(err error, codes ...syscall.Errno) bool {
 	return false
 }
 
+// codedCtxError maps a context outcome to a coded error using the given
+// cancellation and timeout messages.
+func codedCtxError(ctx context.Context, cancelMsg, timeoutMsg string) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return &Error{Code: apperror.Cancelled, Message: cancelMsg}
+	}
+	return &Error{Code: apperror.Timeout, Message: timeoutMsg}
+}
+
 // mapDialError classifies a failed TCP dial.
 func mapDialError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
-		}
-		return &Error{Code: apperror.Timeout, Message: "Connection timed out"}
+		return codedCtxError(ctx, "Connection cancelled", "Connection timed out")
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -131,10 +137,7 @@ func mapHandshakeError(ctx context.Context, err error) error {
 		return hkErr
 	}
 	if ctx.Err() != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
-		}
-		return &Error{Code: apperror.Timeout, Message: "Connection timed out"}
+		return codedCtxError(ctx, "Connection cancelled", "Connection timed out")
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "unable to authenticate") ||

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,7 +105,7 @@ func assertErrorCode(t *testing.T, err error, code string) {
 // credential is exchanged, so the server's auth callbacks never run.
 func TestConnectHostKeyUnknownRejectsBeforeAuth(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	keys := newMemoryHostKeys() // empty trust store
 
 	_, err := Connect(context.Background(), baseOptions(t, srv, keys))
@@ -119,7 +120,7 @@ func TestConnectHostKeyUnknownRejectsBeforeAuth(t *testing.T) {
 
 func TestConnectHostKeyChangedRejectsBeforeAuth(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint()[:16]) // deliberately wrong fingerprint
 
@@ -205,7 +206,7 @@ func TestConnectHostKeyStoreForeignCodeIsUnknown(t *testing.T) {
 
 func TestConnectPasswordAuth(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -237,7 +238,7 @@ func mustHost(t *testing.T, srv *sshtest.Server) string {
 
 func TestConnectPasswordAuthFailed(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return false }
+	srv.SetPasswordOK(func(user, pass string) bool { return false })
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -251,10 +252,10 @@ func TestConnectPasswordAuthFailed(t *testing.T) {
 func TestConnectKeyboardInteractive(t *testing.T) {
 	srv := sshtest.New(t)
 	var gotAnswers []string
-	srv.KeyboardOK = func(user string, questions []string, echos []bool, answers []string) bool {
+	srv.SetKeyboardOK(func(user string, questions []string, echos []bool, answers []string) bool {
 		gotAnswers = answers
 		return answers[0] == "secret" && answers[1] == "secret"
-	}
+	})
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -273,13 +274,13 @@ func TestConnectKeyboardInteractive(t *testing.T) {
 // non-password prompt stays empty.
 func TestConnectKeyboardInteractiveElectronMatrix(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.KeyboardQuestions = []string{"Password: ", "Verification code: ", "OTP: "}
-	srv.KeyboardEchos = []bool{true, false, true}
+	srv.SetKeyboardQuestions([]string{"Password: ", "Verification code: ", "OTP: "})
+	srv.SetKeyboardEchos([]bool{true, false, true})
 	var gotAnswers []string
-	srv.KeyboardOK = func(user string, questions []string, echos []bool, answers []string) bool {
+	srv.SetKeyboardOK(func(user string, questions []string, echos []bool, answers []string) bool {
 		gotAnswers = answers
 		return answers[0] == "secret" && answers[1] == "secret" && answers[2] == ""
-	}
+	})
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -338,9 +339,9 @@ func TestConnectNilHostKeys(t *testing.T) {
 func TestConnectPrivateKeyFromContent(t *testing.T) {
 	srv := sshtest.New(t)
 	pub, _, priv := testKeyPair(t)
-	srv.PublicKeyOK = func(user string, key ssh.PublicKey) bool {
+	srv.SetPublicKeyOK(func(user string, key ssh.PublicKey) bool {
 		return user == "user" && string(key.Marshal()) == string(pub.Marshal())
-	}
+	})
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -359,9 +360,9 @@ func TestConnectPrivateKeyFromContent(t *testing.T) {
 func TestConnectPrivateKeyFromPath(t *testing.T) {
 	srv := sshtest.New(t)
 	pub, _, priv := testKeyPair(t)
-	srv.PublicKeyOK = func(user string, key ssh.PublicKey) bool {
+	srv.SetPublicKeyOK(func(user string, key ssh.PublicKey) bool {
 		return string(key.Marshal()) == string(pub.Marshal())
-	}
+	})
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -413,7 +414,7 @@ func TestConnectPrivateKeyPathMissing(t *testing.T) {
 // records a new key only after the full connect (PTY+shell) succeeds.
 func TestConnectAcceptHostKeyUnknown(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	keys := newMemoryHostKeys()
 
 	opts := baseOptions(t, srv, keys)
@@ -435,7 +436,7 @@ func TestConnectAcceptHostKeyUnknown(t *testing.T) {
 // checking that the callback accepted the key while auth still failed.
 func TestConnectAcceptHostKeyAuthStillFails(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return false }
+	srv.SetPasswordOK(func(user, pass string) bool { return false })
 	keys := newMemoryHostKeys()
 
 	opts := baseOptions(t, srv, keys)
@@ -446,7 +447,7 @@ func TestConnectAcceptHostKeyAuthStillFails(t *testing.T) {
 
 func TestConnectCancelStalledHandshake(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.StallHandshake = true
+	srv.SetStallHandshake(true)
 	keys := newMemoryHostKeys()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -472,7 +473,7 @@ func TestConnectCancelStalledHandshake(t *testing.T) {
 
 func TestConnectTimeoutStalledHandshake(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.StallHandshake = true
+	srv.SetStallHandshake(true)
 	keys := newMemoryHostKeys()
 
 	opts := baseOptions(t, srv, keys)
@@ -490,8 +491,8 @@ func TestConnectTimeoutStalledHandshake(t *testing.T) {
 // channel, so openShell's NewSession would hang forever without the deadline.
 func TestConnectTimeoutStalledSessionOpen(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.StallSessionOpen = true
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetStallSessionOpen(true)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -521,8 +522,8 @@ func TestConnectTimeoutStalledSessionOpen(t *testing.T) {
 // CANCELLED without leaking the openShell goroutine.
 func TestConnectCancelStalledPTY(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.StallPTY = true
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetStallPTY(true)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -601,10 +602,10 @@ func TestConnectHostNotFound(t *testing.T) {
 // TestConnectPTYAndResize verifies the initial PTY size and window-change.
 func TestConnectPTYAndResize(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sizes := make(chan [2]int, 8)
 	exited := make(chan struct{})
-	srv.OnShell = sshtest.SizeShell(sizes, exited)
+	srv.SetOnShell(sshtest.SizeShell(sizes, exited))
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -638,10 +639,10 @@ func TestConnectPTYAndResize(t *testing.T) {
 // Electron build's term).
 func TestConnectPTYTerminalType(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	terms := make(chan string, 1)
 	exited := make(chan struct{})
-	srv.OnShell = sshtest.TermShell(terms, exited)
+	srv.SetOnShell(sshtest.TermShell(terms, exited))
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -664,7 +665,7 @@ func TestConnectPTYTerminalType(t *testing.T) {
 // must work — no state from the previous connection may leak in.
 func TestConnectReconnectSafety(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -687,8 +688,8 @@ func TestConnectReconnectSafety(t *testing.T) {
 
 func TestConnectRemoteClose(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnShell = func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		shellSeen := make(chan struct{})
 		go func() {
 			defer close(shellSeen)
@@ -703,7 +704,7 @@ func TestConnectRemoteClose(t *testing.T) {
 		_, _ = ch.Write([]byte("bye"))
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		_ = ch.Close()
-	}
+	})
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -726,7 +727,7 @@ func TestConnectRemoteClose(t *testing.T) {
 
 func TestCloseIsIdempotent(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -771,8 +772,8 @@ func TestConstants(t *testing.T) {
 // returns the command's stdout.
 func TestExecStdoutReturns(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.EchoExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.EchoExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -795,8 +796,8 @@ func TestExecStdoutReturns(t *testing.T) {
 // into the caller or IPC.
 func TestExecNonZeroExitEmptyStdout(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.ExitExec("", "access token sk-secret-123", 1)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.ExitExec("", "access token sk-secret-123", 1))
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -816,8 +817,8 @@ func TestExecNonZeroExitEmptyStdout(t *testing.T) {
 // parity) — the exit status only errors when nothing was produced.
 func TestExecNonZeroExitWithStdout(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.ExitExec("partial", "boom", 1)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.ExitExec("partial", "boom", 1))
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -839,8 +840,8 @@ func TestExecNonZeroExitWithStdout(t *testing.T) {
 // no goroutines behind.
 func TestExecTimeout(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.StallExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.StallExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -863,8 +864,8 @@ func TestExecTimeout(t *testing.T) {
 // goroutine.
 func TestExecCancel(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.StallExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.StallExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -905,11 +906,11 @@ func TestExecCancel(t *testing.T) {
 // server's session limit under monitor polling.
 func TestExecTimeoutLateOpenClosed(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sizes := make(chan [2]int, 8)
 	exited := make(chan struct{})
-	srv.OnShell = sshtest.SizeShell(sizes, exited)
-	srv.OnExec = sshtest.EchoExec
+	srv.SetOnShell(sshtest.SizeShell(sizes, exited))
+	srv.SetOnExec(sshtest.EchoExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -982,11 +983,11 @@ func TestExecTimeoutLateOpenClosed(t *testing.T) {
 // Run with -race -count to cover the race semantics.
 func TestExecTimeoutLateOpenBothReady(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sizes := make(chan [2]int, 8)
 	exited := make(chan struct{})
-	srv.OnShell = sshtest.SizeShell(sizes, exited)
-	srv.OnExec = sshtest.StallExec
+	srv.SetOnShell(sshtest.SizeShell(sizes, exited))
+	srv.SetOnExec(sshtest.StallExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1062,8 +1063,8 @@ func waitForCond(t *testing.T, timeout time.Duration, what string, cond func() b
 // returns coded UNKNOWN with a generic message (no command/stdout/path).
 func TestExecStdoutOverflow(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.ExitExec(strings.Repeat("x", 2*1024*1024+64*1024), "", 0)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.ExitExec(strings.Repeat("x", 2*1024*1024+64*1024), "", 0))
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1085,8 +1086,8 @@ func TestExecStdoutOverflow(t *testing.T) {
 // channel; stdout still comes back and no stderr content leaks.
 func TestExecStderrBounded(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.ExitExec("ok", strings.Repeat("e", 2*1024*1024+128*1024), 0)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.ExitExec("ok", strings.Repeat("e", 2*1024*1024+128*1024), 0))
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1108,11 +1109,11 @@ func TestExecStderrBounded(t *testing.T) {
 // session — the shell still echoes stdin and accepts resize afterwards.
 func TestExecAfterPTYStillReadsWrites(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sizes := make(chan [2]int, 8)
 	exited := make(chan struct{})
-	srv.OnShell = sshtest.SizeShell(sizes, exited)
-	srv.OnExec = sshtest.EchoExec
+	srv.SetOnShell(sshtest.SizeShell(sizes, exited))
+	srv.SetOnExec(sshtest.EchoExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1149,8 +1150,8 @@ func TestExecAfterPTYStillReadsWrites(t *testing.T) {
 // own channel and neither disturbs the other.
 func TestExecConcurrent(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.EchoExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.EchoExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1193,8 +1194,8 @@ func TestExecConcurrent(t *testing.T) {
 // RED/GREEN: an exec on a closed session fails immediately with coded UNKNOWN.
 func TestExecAfterSessionClose(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.EchoExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.EchoExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1213,8 +1214,8 @@ func TestExecAfterSessionClose(t *testing.T) {
 // promptly and leaves no goroutines behind.
 func TestExecSessionCloseReleasesInFlight(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.StallExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.StallExec)
 	keys := newMemoryHostKeys()
 	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
 
@@ -1344,5 +1345,109 @@ func TestMapForwardError(t *testing.T) {
 	err = mapForwardError(errors.New("connection reset"))
 	if !errors.As(err, &coded) || coded.Code != apperror.Unknown {
 		t.Fatalf("mapForwardError other = %v", err)
+	}
+}
+
+type blackholeConn struct {
+	net.Conn
+	blackholed *atomic.Bool
+}
+
+func (c *blackholeConn) Write(p []byte) (int, error) {
+	if c.blackholed.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func TestKeepAliveClosesBlackholedSession(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	var blackholed atomic.Bool
+	opts := baseOptions(t, srv, keys)
+	opts.KeepAliveInterval = 20 * time.Millisecond
+	opts.KeepAliveTimeout = 30 * time.Millisecond
+	opts.KeepAliveMaxMissed = 3
+	opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &blackholeConn{Conn: c, blackholed: &blackholed}, nil
+	}
+
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+
+	// Let at least one keepalive probe succeed (DiscardRequests replies ok=false, err=nil).
+	time.Sleep(50 * time.Millisecond)
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- sess.Wait() }()
+
+	blackholed.Store(true)
+
+	select {
+	case err := <-waitDone:
+		if err == nil {
+			t.Fatal("Wait returned nil after keepalive teardown, want error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session was not closed by keepalive after blackhole")
+	}
+}
+
+func TestKeepAliveExitsCleanlyOnClose(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	before := runtime.NumGoroutine()
+	opts := baseOptions(t, srv, keys)
+	opts.KeepAliveInterval = 20 * time.Millisecond
+	opts.KeepAliveTimeout = 30 * time.Millisecond
+	opts.KeepAliveMaxMissed = 3
+
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitForGoroutines(t, before, 3*time.Second)
+}
+
+func TestExecPreCancelledCtx(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.EchoExec)
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	sess, err := Connect(context.Background(), baseOptions(t, srv, keys))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+
+	waitForCond(t, 3*time.Second, "terminal session opened", func() bool {
+		return srv.TotalSessionsOpened() >= 1
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = sess.Exec(ctx, "echo hi", 5*time.Second)
+	assertErrorCode(t, err, apperror.Cancelled)
+	if opened := srv.TotalSessionsOpened(); opened != 1 {
+		t.Fatalf("sessions opened = %d, want 1 (pre-cancelled Exec must not open a channel)", opened)
 	}
 }

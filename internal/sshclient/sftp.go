@@ -23,7 +23,6 @@ type SFTPClient interface {
 	Open(path string) (io.ReadCloser, error)
 	Create(path string) (io.WriteCloser, error)
 	Mkdir(path string) error
-	MkdirAll(path string) error
 	Remove(path string) error
 	RemoveDirectory(path string) error
 	Rename(oldpath, newpath string) error
@@ -45,7 +44,6 @@ func (a *sftpClientAdapter) RealPath(path string) (string, error)       { return
 func (a *sftpClientAdapter) Open(path string) (io.ReadCloser, error)    { return a.c.Open(path) }
 func (a *sftpClientAdapter) Create(path string) (io.WriteCloser, error) { return a.c.Create(path) }
 func (a *sftpClientAdapter) Mkdir(path string) error                    { return a.c.Mkdir(path) }
-func (a *sftpClientAdapter) MkdirAll(path string) error                 { return a.c.MkdirAll(path) }
 func (a *sftpClientAdapter) Remove(path string) error                   { return a.c.Remove(path) }
 func (a *sftpClientAdapter) RemoveDirectory(path string) error {
 	return a.c.RemoveDirectory(path)

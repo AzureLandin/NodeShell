@@ -6,6 +6,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"nodeshell/internal/apperror"
 )
 
 // Event names match src/shared/types.ts IPC constants.
@@ -172,14 +174,17 @@ func (s *Service) SetActive(sessionID, title string) {
 	s.mu.Lock()
 	s.active = p
 	s.mu.Unlock()
-	// Start the poller parked on its gate, then hand the lock over: the first
-	// event (null snapshot) is emitted after the lock is released so a sink
-	// that re-enters SetActive/Dispose can never deadlock, and the gate is
-	// opened unconditionally afterwards so a concurrent switch that already
-	// cancelled this generation still joins it.
+	// Start the poller parked on its gate, then release trans before emitting
+	// the initial null snapshot (checking isCurrent first so a concurrent
+	// DisposeAll or switch that already superseded p suppresses the emit).
+	// close(p.start) runs unconditionally afterwards so any concurrent switch or
+	// DisposeAll waiting on <-p.done can always join p.run(). (Per EventSink,
+	// Emit must not synchronously re-enter SetActive/Dispose/DisposeAll.)
 	go p.run()
 	s.trans.Unlock()
-	s.sink.Emit(EventUpdate, UpdateEvent{SessionID: &sessionID})
+	if s.isCurrent(p) {
+		s.sink.Emit(EventUpdate, UpdateEvent{SessionID: &sessionID})
+	}
 	close(p.start)
 }
 
@@ -238,57 +243,73 @@ func (s *Service) beginSwitch() bool {
 	return true
 }
 
-// isCurrent reports whether p is still the active poller; the poll goroutine
-// checks it before every emit so a cancelled generation stays silent.
+// isCurrent reports whether p is still the active poller and the service is
+// open; the poll goroutine checks it before every emit so a cancelled
+// generation stays silent.
 func (s *Service) isCurrent(p *poller) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.active == p
+	return !s.closed && s.active == p
 }
 
 // run is the poller goroutine: it waits for its start gate (the initial null
 // snapshot must precede the first tick), does one immediate tick, then
-// interval ticks. The synchronous tick never overlaps itself (a slow exec
-// simply delays the next tick), and cancellation exits the loop promptly —
-// including a cancellation that landed before the gate was opened.
+// schedules subsequent ticks with a timer. Consecutive tick failures apply
+// exponential backoff from interval up to max(interval*8, 30s), resetting
+// immediately to interval on any successful tick.
 func (p *poller) run() {
 	defer close(p.done)
 	<-p.start
 	if p.ctx.Err() != nil {
 		return
 	}
-	p.tick()
-	t := time.NewTicker(p.svc.interval)
-	defer t.Stop()
+	maxBackoff := max(p.svc.interval*8, 30*time.Second)
+	delay := p.svc.interval
+	consecutiveErrs := 0
+	nextDelay := func(ok bool) time.Duration {
+		if ok {
+			consecutiveErrs = 0
+			return p.svc.interval
+		}
+		consecutiveErrs++
+		if consecutiveErrs == 1 {
+			return p.svc.interval
+		}
+		return min(delay*2, maxBackoff)
+	}
+
+	delay = nextDelay(p.tick())
 	for {
+		t := time.NewTimer(delay)
 		select {
 		case <-t.C:
-			p.tick()
+			delay = nextDelay(p.tick())
 		case <-p.ctx.Done():
+			t.Stop()
 			return
 		}
 	}
 }
 
-func (p *poller) tick() {
+func (p *poller) tick() bool {
 	if !p.svc.isCurrent(p) {
-		return
+		return false
 	}
 	if p.svc.execer == nil {
 		// A mis-wired service must fail observably — never panic inside the
 		// poll goroutine, which would skip close(done) and hang every join.
 		p.fail(errors.New("Monitor unavailable"))
-		return
+		return false
 	}
 	out, err := p.svc.execer.Exec(p.sessionID, p.ctx, Script(), p.svc.execTimeout)
 	if err != nil {
 		p.fail(err)
-		return
+		return false
 	}
 	raw, err := parseMonitorOutput(out)
 	if err != nil {
 		p.failTrusted(err)
-		return
+		return false
 	}
 	now := time.Now()
 	var cpuPercent *float64
@@ -305,7 +326,7 @@ func (p *poller) tick() {
 	}
 	p.prev = &sampleState{cpu: raw.CPU, net: raw.Net, at: now}
 	if !p.svc.isCurrent(p) {
-		return
+		return false
 	}
 	snap := Snapshot{
 		Title:          p.title,
@@ -323,14 +344,7 @@ func (p *poller) tick() {
 		UpdatedAt:      now.UnixMilli(),
 	}
 	p.svc.sink.Emit(EventUpdate, UpdateEvent{SessionID: &p.sessionID, Snapshot: &snap})
-}
-
-// codedError is implemented by errors that carry a stable machine-readable
-// code (the production sessions/sshclient errors); only their messages — which
-// are hand-written generic strings that never embed paths or secrets — are
-// trusted for the frontend.
-type codedError interface {
-	ErrorCode() string
+	return true
 }
 
 // fail emits a snapshot-null error event when this poller is still current.
@@ -340,8 +354,7 @@ type codedError interface {
 // through. The session itself is never closed by a monitoring failure.
 func (p *poller) fail(err error) {
 	msg := "Monitor unavailable"
-	var coded codedError
-	if errors.As(err, &coded) {
+	if apperror.CodeOf(err) != "" {
 		if m := err.Error(); m != "" {
 			msg = m
 		}
