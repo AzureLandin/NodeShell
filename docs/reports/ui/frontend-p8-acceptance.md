@@ -1,8 +1,8 @@
 # 前端工程改造 P8 验收记录
 
-日期：2026-11-12。范围：P1—P7 后的最终回归、残留竞态修复、本机构建和验收边界整理。
+更新日期：2026-11-14。范围：P1—P7 后的最终回归、残留竞态修复、本机构建和后续 CI 验收。
 
-**结论：本机代码与自动门禁通过；原生交互、其他平台和真实性能验收尚未完成，整份改造计划仍有发布验收项。** 本轮没有创建提交、推送分支、触发远端 CI 或发布版本。
+**结论：代码门禁、macOS/Windows/Linux 原生构建打包与 MCP smoke 均通过；原生交互和真实性能验收尚未完成，整份改造计划仍有发布验收项。**
 
 ## 环境与验证方法
 
@@ -48,6 +48,8 @@ discover/list 的结果按会话生命周期和读取版本接受。命令开始
 | macOS ARM64 Wails | 通过 | 编译、应用打包与 ad-hoc 自签名；未启动窗口做交互 |
 | MCP smoke | 通过 | 最终原生程序；initialize、10 个工具、ping；3 响应，stderr 为空 |
 | macOS DMG / ZIP | 通过 | 现有脚本打包；ZIP 完整性、DMG 校验和及应用签名校验通过，未公证或发布 |
+| macOS/Windows/Linux CI | 通过 | CI `43355540701`；三平台 typecheck、420 项前端测试、lint、Go vet/tests、Wails build 和 MCP smoke 均通过；三平台产物已上传 |
+| Linux 安装包 | 通过 | 同一 CI 验证 AppImage、deb、pacman、rpm |
 | 差异与产物 | 通过 | `git diff --check`；dist、二进制和默认生成模板均受忽略规则保护 |
 
 最终前端构建后执行的命令核心如下：
@@ -83,9 +85,12 @@ bash scripts/package-macos.sh build/bin/nodeshell.app build/bin NodeShell-2.2.0-
 | --- | --- | --- |
 | macOS 原生主题/布局/语言 | 工具受限，未验证 | 本机 Wails：明暗/系统主题、中英长文、窄窗和缩放，无溢出及 Portal 级联变化 |
 | 原生输入与弹层 | 工具受限，未验证 | 本机 Wails：Tabs/关闭焦点、嵌套 Escape、菜单后远端 Escape、剪贴板、IME、拖放各场景实际验证 |
-| Windows 包与 MCP | 未运行 | 现有 Windows 原生 CI runner；保持 `-windowsconsole`，构建、NSIS、smoke 与交互验收 |
-| Linux 包与 MCP | 未运行 | 现有 Linux 原生 CI runner；webkit2gtk 4.1 标签、四种包、smoke 与交互验收 |
+| Windows 包与 MCP | CI 通过 | Windows 原生 CI 已完成构建、NSIS 打包路径和 smoke；桌面交互仍未验收 |
+| Linux 包与 MCP | CI 通过 | Linux 原生 CI 已完成 webkit2gtk 4.1 构建、四种包校验和 smoke；桌面交互仍未验收 |
+| macOS CI 包与 MCP | CI 通过 | `macos-15` ARM64 完成 Wails 构建、smoke 和 DMG/ZIP 打包；签名/公证未执行 |
 | 原生性能基线/最终 | 未采样 | 对相同规模多会话、SFTP 大目录、Agent 长对话及多任务采样，记录启动/耗时/内存与环境 |
 | 正式签名、公证与发布 | 未执行 | 使用现有 CI 和项目发布流程；本地产物为 ad-hoc 验证包 |
 
-本次浏览器枚举返回 `The browser access host is unavailable`；请求本地 NodeShell 应用访问返回 `Computer Use was not approved to use NodeShell`。没有绕过这些限制或把截图/交互记为通过，也没有修改用户数据来制造验收环境。源码和自动门禁已收尾，上表保留为 P8 发布验收项，后续凭实际结果关闭，不能将 P8 整体标为验收通过。
+CI `43354538277` 首次使用 `macos-15` 后暴露契约测试仍要求 `macos-14`；将断言更新为 `macos-15` 后，CI `43355540701` 三个平台全部通过，耗时约 5 分 22 秒。该次运行的 macOS job 使用 `macos-15-arm64` runner；Linux、Windows、macOS 产物分别为 `NodeShell-2.2.0-linux`、`NodeShell-2.2.0-windows`、`NodeShell-2.2.0-macos`。
+
+本次 `cua.getState()` 未发现 NodeShell 应用，浏览器服务仍返回 `The browser access host is unavailable`；先前请求本地应用访问也曾返回 `Computer Use was not approved to use NodeShell`。没有绕过这些限制或把交互记为通过，也没有修改用户数据来制造验收环境。上表保留原生交互、真实性能和正式签名/公证为待验收项，不能将 P8 整体标为验收通过。

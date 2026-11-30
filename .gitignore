@@ -38,6 +38,7 @@ docs/superpowers/
 /build/windows/
 # Default macOS template emitted by Wails; custom packaging templates must be tracked explicitly.
 /build/darwin/Info.plist
+/build/darwin/Info.dev.plist
 /wailsjs/
 /package.json.md5
 /nodeshell

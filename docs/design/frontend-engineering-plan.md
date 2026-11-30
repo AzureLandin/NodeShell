@@ -1,6 +1,6 @@
 # NodeShell 前端工程改造计划
 
-日期：2026-11-12。状态：P1—P7 实现完成，P8 本机代码收尾和自动检查完成；macOS ARM64 原生构建、MCP smoke 和本地打包通过。P8 原生交互、Windows/Linux 和真实性能验收仍待完成，整份计划尚未通过全部发布门槛。详见[P8 验收记录](../reports/ui/frontend-p8-acceptance.md)。
+更新日期：2026-11-14。状态：P1—P7 实现完成，P8 代码和自动门禁完成；远端 macOS/Windows/Linux 构建、打包与 MCP smoke 全部通过。原生交互、真实性能和正式签名/公证仍待验收，整份计划尚未通过全部发布门槛。详见[P8 验收记录](../reports/ui/frontend-p8-acceptance.md)。
 
 ## 1. 目标与范围
 
@@ -373,6 +373,7 @@ P5 和 P6 是独立决策，不捆绑引入依赖。P7 中不涉及试点状态�
 - Go 1.26 下 vet 通过；22 包逐包 `-count=1 -timeout 90s`，21 个含测试包通过，sshtest 无独立测试；最终前端重新构建后再检查 vet 和根包。macOS ARM64 Wails 编译/打包/自签名与最终程序 MCP smoke 通过，使用现有脚本生成本地 DMG/ZIP。
 - 本轮未新增依赖、改动 Go/API/CI、调用子代理、提交或发布。保留原有 Canvas 和大 chunk 提示。四会话负载是正确性回归，未测真实 xterm/WebView 性能；原生输入、窗口布局、其他平台、性能和正式签名发布未标为通过。
 - 浏览器服务返回不可用，Computer Use 返回未获准访问 NodeShell，故本轮不能完成原生交互验收，未绕过限制。[验收报告](../reports/ui/frontend-p8-acceptance.md)列出每项状态与后续执行位置；当前是本机自动门禁完成，P8 发布验收仍有待完成项。
+- 后续修复已退役的 `macos-14` runner 为 `macos-15`，并将 CI 结构测试同步更新。远端 CI `43355540701` 于 2026-11-13 三平台全部通过：Linux 四种包校验，Windows 原生构建，macOS ARM64 构建/DMG/ZIP，以及三平台 MCP smoke。原生交互、真实运行性能和正式签名/公证仍未完成，状态详见验收报告。
 
 ## 9. 验证与发布门槛
 
