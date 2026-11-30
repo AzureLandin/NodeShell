@@ -23,6 +23,15 @@ function stepSection(yaml: string, stepName: string): string {
   return yaml.slice(start, end === -1 ? undefined : end)
 }
 
+// Scoped to one matrix include entry: from "- platform: X" to the next entry.
+function matrixEntry(yaml: string, platform: string): string {
+  const start = yaml.indexOf(`- platform: ${platform}`)
+  if (start === -1) throw new Error(`missing matrix entry: ${platform}`)
+  const rest = yaml.slice(start + 1)
+  const next = rest.search(/\n\s+- platform:/)
+  return next === -1 ? rest : rest.slice(0, next)
+}
+
 describe('CI workflow structure', () => {
   it('has .github/workflows/ci.yml', () => {
     expect(() => readYaml('.github/workflows/ci.yml')).not.toThrow()
@@ -57,6 +66,33 @@ describe('CI workflow structure', () => {
   it('keeps both MCP smoke scripts present', () => {
     expect(existsSync(new URL('scripts/mcp-smoke.ps1', repoRoot))).toBe(true)
     expect(existsSync(new URL('scripts/mcp-smoke.sh', repoRoot))).toBe(true)
+  })
+})
+
+describe('CI race and static gates', () => {
+  const ci = readYaml('.github/workflows/ci.yml')
+
+  it('runs the Go race detector on macOS and Linux', () => {
+    expect(matrixEntry(ci, 'macos')).toMatch(/go-test-race: '-race'/)
+    expect(matrixEntry(ci, 'linux')).toMatch(/go-test-race: '-race'/)
+  })
+
+  it('keeps -race off on Windows with a documented reason', () => {
+    const windows = matrixEntry(ci, 'windows')
+    expect(windows).toMatch(/go-test-race: ''/)
+    expect(windows).not.toMatch(/go-test-race: '-race'/)
+    // GitHub's Windows runner has no MinGW cgo toolchain to link the race runtime.
+    expect(windows).toMatch(/MinGW/)
+    expect(windows).toMatch(/cgo/)
+  })
+
+  it('feeds the matrix flag into one-package-at-a-time tests with a 90s cap', () => {
+    expect(ci).toContain('go test ${{ matrix.go-test-race }} -count=1 -timeout 90s')
+    expect(ci).toContain("grep -v '/node_modules/'")
+  })
+
+  it('gates on gofmt for tracked Go files without adding a toolchain', () => {
+    expect(ci).toContain("git ls-files -z '*.go' | xargs -0 gofmt -l")
   })
 })
 

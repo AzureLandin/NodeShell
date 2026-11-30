@@ -18,11 +18,11 @@ Toolchain: Go 1.26, Node 22 (CI), Wails v2.13. The Wails CLI is not an npm depen
 
 ## Verify
 
-- Full check: `npm run typecheck`, `npm test`, `npm run lint`, `npm run build:wails`, `go vet ./...`, then Go tests.
+- Full check: `npm run typecheck`, `npm test`, `npm run lint`, `gofmt -l` on tracked Go files, `npm run build:wails`, `go vet ./...`, then Go tests.
 - Single frontend test: `npm test -- tests/ui/settings.test.tsx`.
 - Single Go test: `go test ./internal/mcpcli -run TestName -count=1`. Root-package tests use `go test . -run TestName -count=1` and require `frontend/dist`.
 - With `node_modules` present, filter it from Go package lists like CI: `go test $(go list ./... | grep -v /node_modules/)`. CI runs one package at a time with `-timeout 90s`; keep test waits bounded.
-- CI keeps `-race` off on every platform (matrix entries set `go-test-race: ''`). Local race runs have a history of hanging on Linux/macOS.
+- CI runs `-race` on every macOS and Linux package test; Windows keeps `go-test-race: ''` because the runner has no MinGW cgo toolchain to link the race runtime. The full local suite (one package at a time, `-timeout 90s`) is green — treat a hang as a test bug to fix, not as a reason to drop the flag. CI also gates `gofmt -l` on tracked Go files; keep both gates green.
 
 ## Architecture and API contract
 

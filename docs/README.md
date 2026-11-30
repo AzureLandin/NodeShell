@@ -16,6 +16,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | [reports/agent](reports/agent/) | Agent 供应商、模型与工具调用 |
+| [reports/backend](reports/backend/) | 后端 P0 修复、复杂度重构与长期门禁（M1–M6） |
 | [reports/mcp](reports/mcp/) | MCP 权限与外部客户端集成 |
 | [reports/terminal](reports/terminal/) | 多会话终端与 xterm.js 优化 |
 | [reports/transfer](reports/transfer/) | SFTP、文件传输任务中心与拖放上传 |
