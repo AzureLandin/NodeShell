@@ -3,12 +3,19 @@
 package permission
 
 import (
+	"context"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func platformPrompt(req Request) Decision {
+// platformPrompt shows a blocking MessageBoxW. Windows cannot terminate that
+// call from outside; Ask unblocks on ctx cancellation, so only the pre-check
+// here avoids opening a box after cancellation.
+func platformPrompt(ctx context.Context, req Request) Decision {
+	if ctx.Err() != nil {
+		return DecisionDeny
+	}
 	title, err := windows.UTF16PtrFromString("NodeShell")
 	if err != nil {
 		return DecisionDeny

@@ -195,6 +195,37 @@ func TestLegacyMigrationRunsOnceOnly(t *testing.T) {
 	}
 }
 
+// Regression: when settings already list non-legacy providers, the old
+// unprefixed key has no reachable destination. Migrating it into
+// agent-api-key:legacy would orphan the secret, so the stale account must be
+// deleted instead.
+func TestMigrationWithExistingProvidersDropsStaleLegacyKey(t *testing.T) {
+	svc, keys, dir := newTestService(t)
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(
+		`{"agentProviders":[{"id":"p1","name":"P1","baseUrl":"https://p1.test/v1","models":["m1"]}]}`,
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.Set(credentials.ServiceName, KeyAccount, "sk-stale-legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := svc.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if len(st.Providers) != 1 || st.Providers[0].ID != "p1" {
+		t.Fatalf("providers = %+v, want only p1", st.Providers)
+	}
+	snap := keys.snapshot()
+	if got, ok := snap[credentials.ServiceName+":"+KeyAccountFor(settings.LegacyProviderID)]; ok {
+		t.Fatalf("orphaned agent-api-key:legacy entry left behind: %q", got)
+	}
+	if _, ok := snap[credentials.ServiceName+":"+KeyAccount]; ok {
+		t.Fatal("stale unprefixed KeyAccount was not removed")
+	}
+}
+
 func TestConcurrentUpsertAndDeleteUnderRace(t *testing.T) {
 	svc, _, _ := newTestService(t)
 	var wg sync.WaitGroup

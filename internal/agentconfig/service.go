@@ -346,39 +346,75 @@ func (s *Service) ensureMigratedLocked() error {
 	if s.migrated {
 		return nil
 	}
-	legacyKey, err := s.keys.Get(credentials.ServiceName, KeyAccount)
-	if err != nil && !errors.Is(err, credentials.ErrNotFound) {
-		return errUnknown("Failed to read the agent API key")
-	}
-	if err == nil && legacyKey != "" {
-		dest := KeyAccountFor(settings.LegacyProviderID)
-		_, destErr := s.keys.Get(credentials.ServiceName, dest)
-		if destErr != nil && !errors.Is(destErr, credentials.ErrNotFound) {
-			return errUnknown("Failed to read the agent API key")
-		}
-		if errors.Is(destErr, credentials.ErrNotFound) {
-			if err := s.writeKeyLocked(settings.LegacyProviderID, legacyKey); err != nil {
-				return err
-			}
-		}
-		if err := s.keys.Delete(credentials.ServiceName, KeyAccount); err != nil &&
-			!errors.Is(err, credentials.ErrNotFound) {
-			return errUnknown("Failed to clear the agent API key")
-		}
-	}
-
+	// Read settings first: an already-configured provider list decides whether
+	// the unprefixed legacy key has a reachable destination at all.
 	current, err := s.settings.Get()
 	if err != nil {
 		return err
 	}
+	_, legacyPresent := findProvider(current.AgentProviders, settings.LegacyProviderID)
+	legacyReachable := !current.AgentProvidersPresent || legacyPresent
+	var legacyKey string
+	if legacyReachable {
+		legacyKey, err = s.migrateLegacyKeyLocked()
+		if err != nil {
+			return err
+		}
+	} else {
+		// A configured list without the legacy provider would leave any copied
+		// key stranded in an account no provider reads. Drop the stale secret
+		// instead of writing dest.
+		if err := s.deleteLegacyKeyLocked(); err != nil {
+			return err
+		}
+	}
+	if err := s.migrateLegacyProvidersLocked(current, legacyKey); err != nil {
+		return err
+	}
+	s.migrated = true
+	return nil
+}
+
+func (s *Service) migrateLegacyKeyLocked() (string, error) {
+	legacyKey, err := s.keys.Get(credentials.ServiceName, KeyAccount)
+	if err != nil && !errors.Is(err, credentials.ErrNotFound) {
+		return "", errUnknown("Failed to read the agent API key")
+	}
+	if err != nil || legacyKey == "" {
+		return "", nil
+	}
+	dest := KeyAccountFor(settings.LegacyProviderID)
+	_, destErr := s.keys.Get(credentials.ServiceName, dest)
+	if destErr != nil && !errors.Is(destErr, credentials.ErrNotFound) {
+		return "", errUnknown("Failed to read the agent API key")
+	}
+	if errors.Is(destErr, credentials.ErrNotFound) {
+		if err := s.writeKeyLocked(settings.LegacyProviderID, legacyKey); err != nil {
+			return "", err
+		}
+	}
+	if err := s.deleteLegacyKeyLocked(); err != nil {
+		return "", err
+	}
+	return legacyKey, nil
+}
+
+// deleteLegacyKeyLocked removes the pre-named-provider keyring account.
+func (s *Service) deleteLegacyKeyLocked() error {
+	if err := s.keys.Delete(credentials.ServiceName, KeyAccount); err != nil &&
+		!errors.Is(err, credentials.ErrNotFound) {
+		return errUnknown("Failed to clear the agent API key")
+	}
+	return nil
+}
+
+func (s *Service) migrateLegacyProvidersLocked(current settings.AppSettings, legacyKey string) error {
 	if current.AgentProvidersPresent {
-		s.migrated = true
 		return nil
 	}
 	providers := current.AgentProviders
 	if len(providers) == 0 {
 		if legacyKey == "" {
-			s.migrated = true
 			return nil
 		}
 		providers = []settings.AgentProvider{{
@@ -389,15 +425,12 @@ func (s *Service) ensureMigratedLocked() error {
 		}}
 	}
 	defaultID, defaultModel := current.AgentDefaultProviderID, current.AgentDefaultModel
-	if _, err := s.settings.Set(settings.Patch{
+	_, err := s.settings.Set(settings.Patch{
 		AgentProviders:         &providers,
 		AgentDefaultProviderID: &defaultID,
 		AgentDefaultModel:      &defaultModel,
-	}); err != nil {
-		return err
-	}
-	s.migrated = true
-	return nil
+	})
+	return err
 }
 
 func (s *Service) readKeyLocked(providerID string) (string, error) {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -502,5 +503,35 @@ func TestSummaryRunsOnTheSameProviderWithALowEffort(t *testing.T) {
 	}
 	if seen[0].Model != seen[1].Model || seen[0].BaseURL != seen[1].BaseURL {
 		t.Fatalf("the summary left the provider: %+v", seen)
+	}
+}
+
+// Regression: cancelling the context during compaction must return early
+// without overwriting the conversation transcript with a fallback summary.
+func TestCancelledCompactionLeavesTranscriptIntact(t *testing.T) {
+	h := newHarness(t, []fakeTurn{{chunks: []string{"ok"}}}, nil)
+	h.model.failSummary(context.Canceled)
+	seeded := seededHistory()
+	h.seedHistory("s1", seeded)
+
+	cfg := h.cfg()
+	cfg.ContextWindow = testWindow
+	cfg.ContextCompression = CompressionAuto
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	h.svc.mu.Lock()
+	conv := h.svc.convs["s1"]
+	h.svc.mu.Unlock()
+
+	h.svc.prepareContext(ctx, "s1", "host", cfg, conv)
+
+	got := h.history("s1")
+	if len(got) != len(seeded) {
+		t.Fatalf("transcript length changed on cancelled compaction: got %d, want %d", len(got), len(seeded))
+	}
+	if got[0].Role == roleSystem {
+		t.Fatalf("cancelled compaction must not overwrite transcript with summary: %+v", got[0])
 	}
 }

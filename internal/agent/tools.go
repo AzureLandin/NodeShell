@@ -174,7 +174,7 @@ func capResult(out string) string {
 		}
 		return out
 	}
-	return out[:MaxToolResultBytes] + "\n… output truncated"
+	return truncateUTF8Bytes(out, MaxToolResultBytes) + "\n… output truncated"
 }
 
 // formatEntries renders a listing as one line per entry: type marker, size,
@@ -205,7 +205,7 @@ func truncateSummary(s string) string {
 	line := strings.Join(strings.Fields(s), " ")
 	const max = 160
 	if len(line) > max {
-		return line[:max] + "…"
+		return truncateUTF8Bytes(line, max) + "…"
 	}
 	return line
 }

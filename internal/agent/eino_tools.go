@@ -106,7 +106,13 @@ func (t *agentTool) Info(context.Context) (*schema.ToolInfo, error) {
 // text the model sees. A failure is part of the answer, not the end of the
 // run, so the error is returned as the tool result.
 func (t *agentTool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...tool.Option) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	out, summary, ok := t.svc.invokeTool(ctx, t.sessionID, t.title, t.def.name, argumentsInJSON)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	detail := ""
 	if !ok {
 		detail = firstLine(out)

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -1683,6 +1684,73 @@ func TestRapidPromptAfterDoneNoPanic(t *testing.T) {
 	}
 }
 
+// Regression: a prompt started synchronously from run #1's EventDone callback
+// must still be busy and abortable after run #1's defer has executed. The defer
+// used to clear c.running/c.cancel whenever the conversation pointer matched,
+// which made a concurrent third prompt succeed and left run #2 unabortable.
+func TestRapidPromptAfterDoneKeepsSecondRunAbortable(t *testing.T) {
+	mdl := &fakeModel{turns: []fakeTurn{
+		{chunks: []string{"first"}},
+		{chunks: []string{"second"}, block: true},
+	}}
+	cfg := Config{BaseURL: "http://example", Model: "m", APIKey: "sk-test"}
+	var svc *Service
+	sink := &doneNotifySink{}
+	firstDoneCh := make(chan chan struct{}, 1)
+	startedCh := make(chan error, 1)
+	var once sync.Once
+	sink.onDone = func() {
+		once.Do(func() {
+			svc.mu.Lock()
+			firstDone := svc.convs["s1"].done
+			svc.mu.Unlock()
+			firstDoneCh <- firstDone
+			// Start run #2 synchronously, before run #1's defer runs.
+			startedCh <- svc.Prompt("s1", "host", "second", cfg)
+		})
+	}
+	svc = New(Deps{
+		Tools: &fakeTools{},
+		Sink:  sink,
+		Model: func(context.Context, Config) (model.ToolCallingChatModel, error) { return mdl, nil },
+	})
+	defer svc.DisposeAll()
+
+	if err := svc.Prompt("s1", "host", "first", cfg); err != nil {
+		t.Fatalf("first Prompt: %v", err)
+	}
+	var firstDone chan struct{}
+	select {
+	case firstDone = <-firstDoneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run never emitted EventDone")
+	}
+	if err := <-startedCh; err != nil {
+		t.Fatalf("second Prompt from EventDone: %v", err)
+	}
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run's defer did not finish")
+	}
+	waitFor(t, "the second run to start", func() bool { return mdl.callCount() == 2 })
+
+	// Run #1's defer must not have cleared the busy state of run #2.
+	if err := svc.Prompt("s1", "host", "third", cfg); err == nil {
+		t.Fatal("third Prompt was accepted while the second run was in flight")
+	}
+
+	svc.Abort("s1")
+	waitFor(t, "the second run to close", func() bool { return sink.count(EventDone) >= 2 })
+	done := sink.done()
+	if len(done) != 2 || done[0].Aborted || !done[1].Aborted {
+		t.Fatalf("done events = %+v, want first complete then second aborted", done)
+	}
+	if errs := sink.errors(); len(errs) != 0 {
+		t.Fatalf("an abort must not surface as an error: %v", errs)
+	}
+}
+
 // Regression: Clear() followed immediately by DisposeAll() must still join the
 // detached in-flight run before DisposeAll returns.
 func TestClearThenDisposeAllJoinsDetachedRun(t *testing.T) {
@@ -1716,5 +1784,102 @@ func TestClearThenDisposeAllJoinsDetachedRun(t *testing.T) {
 	case <-disposeDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("DisposeAll did not return after detached run unparked")
+	}
+}
+
+// Regression: cancelling mid-tool in a multi-tool turn must stop Eino's
+// sequential ToolsNode loop before tool #2 runs.
+func TestMultiToolCancellationStopsBeforeSecondTool(t *testing.T) {
+	h := newHarness(t, []fakeTurn{
+		{calls: []schema.ToolCall{
+			toolCallFor("call_1", toolBash, `{"command":"first"}`),
+			toolCallFor("call_2", toolBash, `{"command":"second"}`),
+		}},
+		{chunks: []string{"unreachable"}},
+	}, nil)
+	h.tools.block = true
+
+	if err := h.prompt("s1", "host", "run two"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	waitFor(t, "tool #1 to start", func() bool { return len(h.tools.recorded()) == 1 })
+	h.svc.Abort("s1")
+	h.waitDone(t, 1)
+
+	recs := h.tools.recorded()
+	if len(recs) != 1 {
+		t.Fatalf("recorded tool calls = %d, want 1 (tool #2 must not run after abort): %+v", len(recs), recs)
+	}
+	done := h.sink.done()
+	if len(done) != 1 || !done[0].Aborted {
+		t.Fatalf("done events = %+v, want single aborted done event", done)
+	}
+}
+
+// Regression: httpClient sets Timeout == 0 so active SSE streams are not cut
+// off at RequestTimeout, and sets ResponseHeaderTimeout on a cloned transport.
+func TestOpenAIModelClientUsesResponseHeaderTimeout(t *testing.T) {
+	svc := New(Deps{RequestTimeout: 42 * time.Second})
+	client := svc.httpClient()
+	if client.Timeout != 0 {
+		t.Fatalf("client.Timeout = %v, want 0", client.Timeout)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("client.Transport = %T, want *http.Transport", client.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 42*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 42s", tr.ResponseHeaderTimeout)
+	}
+	if tr == http.DefaultTransport {
+		t.Fatal("httpClient must clone http.DefaultTransport instead of mutating it")
+	}
+	if again := svc.httpClient(); again != client {
+		t.Fatal("httpClient must reuse the derived client across calls")
+	}
+	// A test (or caller) may swap the inputs after New; the cache must follow.
+	svc.requestTimeout = 7 * time.Second
+	again := svc.httpClient()
+	if again == client {
+		t.Fatal("httpClient must rebuild after requestTimeout changes")
+	}
+	if tr := again.Transport.(*http.Transport); tr.ResponseHeaderTimeout != 7*time.Second {
+		t.Fatalf("rebuilt ResponseHeaderTimeout = %v, want 7s", tr.ResponseHeaderTimeout)
+	}
+}
+
+// Regression: UTF-8 truncation helpers must never split multi-byte runes and
+// firstLine must use the UTF-8 ellipsis rather than '?'.
+func TestRuneSafeTruncationPreservesValidUTF8(t *testing.T) {
+	cjk := strings.Repeat("中", 120)   // 360 bytes
+	emoji := strings.Repeat("🚀", 100) // 400 bytes
+
+	for _, sample := range []string{cjk, emoji, "prefix-" + cjk + "-suffix"} {
+		fl := firstLine(sample)
+		if !utf8.ValidString(fl) {
+			t.Fatalf("firstLine produced invalid UTF-8: %q", fl)
+		}
+		if !strings.HasSuffix(fl, "…") {
+			t.Fatalf("firstLine must end with ellipsis '…', got %q", fl)
+		}
+
+		sum := truncateSummary(sample)
+		if !utf8.ValidString(sum) {
+			t.Fatalf("truncateSummary produced invalid UTF-8: %q", sum)
+		}
+
+		san := sanitize(sample, "")
+		if !utf8.ValidString(san) {
+			t.Fatalf("sanitize produced invalid UTF-8: %q", san)
+		}
+	}
+
+	bigUTF8 := strings.Repeat("你", MaxToolResultBytes/3+50)
+	capped := capResult(bigUTF8)
+	if !utf8.ValidString(capped) {
+		t.Fatalf("capResult produced invalid UTF-8")
+	}
+	if !strings.Contains(capped, "output truncated") {
+		t.Fatalf("capResult missing truncation marker: %q", capped)
 	}
 }

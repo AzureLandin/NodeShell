@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/model"
 
@@ -191,6 +192,13 @@ type Service struct {
 	execTimeout    time.Duration
 	requestTimeout time.Duration
 
+	// httpMu guards the derived HTTP client below. It is built once and
+	// rebuilt if a caller swaps client or requestTimeout after New.
+	httpMu      sync.Mutex
+	httpCached  *http.Client
+	httpFrom    *http.Client
+	httpTimeout time.Duration
+
 	// mu guards convs, detached and closed. It is never held while an LLM
 	// request runs, a tool executes or an event is emitted.
 	mu       sync.Mutex
@@ -237,15 +245,50 @@ func New(d Deps) *Service {
 	return svc
 }
 
-// openAIModel builds the provider model for one run. The request timeout
-// bounds one provider request, stream included, so it belongs on the client
-// of that request.
+// openAIModel builds the provider model for one run. ResponseHeaderTimeout
+// bounds how long the provider may take to start answering without cutting off
+// a healthy active SSE stream.
 func (s *Service) openAIModel(ctx context.Context, cfg Config) (model.ToolCallingChatModel, error) {
-	client := *s.client
-	if client.Timeout == 0 {
-		client.Timeout = s.requestTimeout
+	return newOpenAIModel(ctx, cfg, s.httpClient())
+}
+
+// httpClient returns the configured HTTP client with Timeout == 0 and a
+// transport whose ResponseHeaderTimeout is s.requestTimeout. The derived
+// client is built once and reused so concurrent runs share one transport;
+// swapping s.client or s.requestTimeout rebuilds it.
+func (s *Service) httpClient() *http.Client {
+	s.httpMu.Lock()
+	defer s.httpMu.Unlock()
+	if s.httpCached != nil && s.httpFrom == s.client && s.httpTimeout == s.requestTimeout {
+		return s.httpCached
 	}
-	return newOpenAIModel(ctx, cfg, &client)
+	client := *s.client
+	client.Timeout = 0
+	var tr *http.Transport
+	switch t := client.Transport.(type) {
+	case *http.Transport:
+		tr = t.Clone()
+	case nil:
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	default:
+		s.cacheHTTPClient(&client)
+		return &client
+	}
+	if tr.ResponseHeaderTimeout == 0 {
+		tr.ResponseHeaderTimeout = s.requestTimeout
+	}
+	client.Transport = tr
+	s.cacheHTTPClient(&client)
+	return &client
+}
+
+// cacheHTTPClient records the derived client while httpMu is held.
+func (s *Service) cacheHTTPClient(client *http.Client) {
+	s.httpFrom, s.httpTimeout, s.httpCached = s.client, s.requestTimeout, client
 }
 
 // Prompt accepts one user message for the session and starts a run in the
@@ -420,7 +463,10 @@ func (s *Service) run(ctx context.Context, cancel context.CancelFunc, done chan 
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		if cur := s.convs[sessionID]; cur == c {
+		// c.done is replaced by every Prompt. Only the run whose done channel
+		// is still current may clear the busy state; otherwise a finishing run
+		// would clobber a prompt started from its EventDone callback.
+		if cur := s.convs[sessionID]; cur == c && c.done == done {
 			c.running = false
 			c.cancel = nil
 		}
@@ -598,7 +644,23 @@ func firstLine(s string) string {
 	line = strings.TrimSpace(line)
 	const max = 200
 	if len(line) > max {
-		return line[:max] + "?"
+		return truncateUTF8Bytes(line, max) + "…"
 	}
 	return line
+}
+
+// truncateUTF8Bytes returns a prefix of s of at most maxBytes bytes without
+// splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"nodeshell/internal/apperror"
 )
 
 func TestSensitive(t *testing.T) {
@@ -231,7 +233,10 @@ func TestChannelGateCtxCancelEmitsClosed(t *testing.T) {
 }
 
 func TestNativeGateInjectedPrompt(t *testing.T) {
-	g := &NativeGate{Prompt: func(req Request) Decision {
+	g := &NativeGate{Prompt: func(ctx context.Context, req Request) Decision {
+		if err := ctx.Err(); err != nil {
+			t.Errorf("prompt ctx already cancelled: %v", err)
+		}
 		if req.Tool != "run_command" {
 			t.Errorf("tool = %q", req.Tool)
 		}
@@ -241,10 +246,79 @@ func TestNativeGateInjectedPrompt(t *testing.T) {
 	if err != nil || d != DecisionAllowOnce {
 		t.Fatalf("Ask = %q %v", d, err)
 	}
-	g.Prompt = func(Request) Decision { return DecisionDeny }
+	g.Prompt = func(context.Context, Request) Decision { return DecisionDeny }
 	d, err = g.Ask(context.Background(), Request{Tool: "run_command"})
 	if err != nil || d != DecisionDeny {
 		t.Fatalf("deny Ask = %q %v", d, err)
+	}
+}
+
+// Regression: cancelling Ask's parent must cancel the context seen by the
+// native dialog seam and fail closed with CANCELLED.
+func TestNativeGateParentCancelCancelsPromptContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	seen := make(chan context.Context, 1)
+	g := &NativeGate{Prompt: func(promptCtx context.Context, req Request) Decision {
+		seen <- promptCtx
+		<-promptCtx.Done()
+		return DecisionAllowOnce // even a late allow must be denied
+	}}
+	askDone := make(chan struct{})
+	var got Decision
+	var askErr error
+	go func() {
+		got, askErr = g.Ask(ctx, Request{Tool: "run_command"})
+		close(askDone)
+	}()
+	var promptCtx context.Context
+	select {
+	case promptCtx = <-seen:
+	case <-time.After(time.Second):
+		t.Fatal("native prompt was not started")
+	}
+	cancel()
+	select {
+	case <-promptCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("parent cancellation did not reach the native prompt")
+	}
+	select {
+	case <-askDone:
+	case <-time.After(time.Second):
+		t.Fatal("Ask did not unblock after cancellation")
+	}
+	if got != DecisionDeny || apperror.CodeOf(askErr) != apperror.Cancelled {
+		t.Fatalf("Ask = %q %v, want deny with CANCELLED", got, askErr)
+	}
+}
+
+// Regression: NativeGate.Timeout bounds a dialog that never answers and
+// cancels the context handed to PromptFunc.
+func TestNativeGateTimeoutCancelsPromptContext(t *testing.T) {
+	seen := make(chan context.Context, 1)
+	g := &NativeGate{
+		Timeout: 20 * time.Millisecond,
+		Prompt: func(promptCtx context.Context, req Request) Decision {
+			seen <- promptCtx
+			<-promptCtx.Done()
+			return DecisionAllowOnce // a late allow must still be denied
+		},
+	}
+	got, err := g.Ask(context.Background(), Request{Tool: "run_command"})
+	select {
+	case promptCtx := <-seen:
+		if promptCtx.Err() == nil {
+			t.Fatal("prompt context was not cancelled on timeout")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("native prompt was not started")
+	}
+	if got != DecisionDeny || apperror.CodeOf(err) != apperror.Cancelled {
+		t.Fatalf("Ask = %q %v, want deny with CANCELLED", got, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ask error = %v, want DeadlineExceeded cause", err)
 	}
 }
 

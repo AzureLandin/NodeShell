@@ -539,6 +539,34 @@ func TestAgentProvidersCapAndSetRoundTrip(t *testing.T) {
 	}
 }
 
+// Config errors cross IPC, so their messages must not carry local absolute
+// file paths from *os.PathError. A directory at the file path produces exactly
+// such an OS error on both read and atomic-replace paths.
+func TestConfigErrorsDoNotLeakLocalPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{dir: dir, path: path}
+	var e *Error
+	_, err := s.Get()
+	if !isError(err, &e) || e.Code != "CONFIG_READ_FAILED" {
+		t.Fatalf("read error = %v, want CONFIG_READ_FAILED", err)
+	}
+	if e.Message != "Failed to read settings" || strings.Contains(e.Message, dir) || strings.Contains(e.Message, "settings.json") {
+		t.Fatalf("read error leaked a path or changed the message: %q", e.Message)
+	}
+
+	err = s.write(AppSettings{})
+	if !isError(err, &e) || e.Code != "CONFIG_WRITE_FAILED" {
+		t.Fatalf("write error = %v, want CONFIG_WRITE_FAILED", err)
+	}
+	if e.Message != "Failed to write settings" || strings.Contains(e.Message, dir) || strings.Contains(e.Message, "settings.json") {
+		t.Fatalf("write error leaked a path or changed the message: %q", e.Message)
+	}
+}
+
 func strp(s string) *string   { return &s }
 func f64p(f float64) *float64 { return &f }
 func isError(err error, out **Error) bool {

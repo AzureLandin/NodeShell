@@ -103,7 +103,7 @@ func sanitize(message, apiKey string) string {
 	out = strings.Join(strings.Fields(out), " ")
 	const max = 300
 	if len(out) > max {
-		return out[:max] + "…"
+		return truncateUTF8Bytes(out, max) + "…"
 	}
 	return out
 }

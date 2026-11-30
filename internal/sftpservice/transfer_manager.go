@@ -601,21 +601,35 @@ func (m *TransferManager) runTask(task *Task, ctx context.Context) {
 	}
 
 	m.mu.Lock()
+	dto, cancel, closed := m.completeTaskLocked(task, ctx, runErr)
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	if !closed {
+		m.sink.Emit(EventTransferTask, dto)
+		m.schedule()
+	}
+}
+
+func (m *TransferManager) completeTaskLocked(task *Task, ctx context.Context, runErr error) (TransferTaskDTO, context.CancelFunc, bool) {
 	cancel := task.cancel
 	task.cancel = nil
-	now := time.Now().UnixMilli()
-	task.finishedAt = now
+	task.finishedAt = time.Now().UnixMilli()
 
-	if runErr == nil {
+	switch {
+	case runErr == nil:
 		task.state = StateSucceeded
 		if task.total > 0 {
 			task.transferred = task.total
 		}
-	} else if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+	case errors.Is(runErr, context.Canceled), errors.Is(runErr, context.DeadlineExceeded):
 		task.state = StateCancelled
-	} else if ctx.Err() != nil && task.state != StateFinalizing {
+	case ctx.Err() != nil && task.state != StateFinalizing:
 		task.state = StateCancelled
-	} else {
+	default:
 		task.state = StateFailed
 		task.err = runErr.Error()
 	}
@@ -629,16 +643,7 @@ func (m *TransferManager) runTask(task *Task, ctx context.Context) {
 	dto := task.toDTO()
 	closed := m.closed
 	m.pruneCompletedLocked()
-	m.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-
-	if !closed {
-		m.sink.Emit(EventTransferTask, dto)
-		m.schedule()
-	}
+	return dto, cancel, closed
 }
 
 // pruneCompletedLocked bounds m.tasks to at most maxCompletedTaskHistory

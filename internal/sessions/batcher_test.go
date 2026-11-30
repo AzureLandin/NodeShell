@@ -562,8 +562,10 @@ func TestBatcherMetricsCountRecvAndEmit(t *testing.T) {
 }
 
 func TestBatcherDiscardSnapshotFlags(t *testing.T) {
+	// Keep the payload below flushBytes so nothing is enqueued before Discard;
+	// an exact-threshold Add races the worker and makes EmitBatches flaky.
 	b := newOutputBatcher(time.Hour, 8, func([]byte) {})
-	b.Add([]byte("12345678"))
+	b.Add([]byte("1234"))
 	b.Discard()
 	s := b.snapshot()
 	if !s.Discarded || !s.Closed {

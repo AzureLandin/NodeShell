@@ -432,6 +432,33 @@ func TestFailedWritesLeaveCacheAndDiskUnchanged(t *testing.T) {
 	}
 }
 
+// Config errors cross IPC, so their messages must not carry local absolute
+// file paths from *os.PathError. A directory at the file path produces exactly
+// such an OS error on both read and atomic-replace paths.
+func TestConfigErrorsDoNotLeakLocalPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hosts.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var e *Error
+	_, err := loadFile(path)
+	if !asError(err, &e) || e.Code != "CONFIG_READ_FAILED" {
+		t.Fatalf("read error = %v, want CONFIG_READ_FAILED", err)
+	}
+	if e.Message != "Failed to read hosts" || strings.Contains(e.Message, dir) || strings.Contains(e.Message, "hosts.json") {
+		t.Fatalf("read error leaked a path or changed the message: %q", e.Message)
+	}
+
+	err = (&Store{path: path}).persist(&hostsFile{Hosts: []HostConfig{}})
+	if !asError(err, &e) || e.Code != "CONFIG_WRITE_FAILED" {
+		t.Fatalf("write error = %v, want CONFIG_WRITE_FAILED", err)
+	}
+	if e.Message != "Failed to write hosts" || strings.Contains(e.Message, dir) || strings.Contains(e.Message, "hosts.json") {
+		t.Fatalf("write error leaked a path or changed the message: %q", e.Message)
+	}
+}
+
 func strp(s string) *string { return &s }
 func intp(i int) *int       { return &i }
 func asError(err error, out **Error) bool {

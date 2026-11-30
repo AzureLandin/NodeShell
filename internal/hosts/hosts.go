@@ -269,7 +269,7 @@ func loadFile(path string) (*hostsFile, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return &hostsFile{Hosts: []HostConfig{}}, nil
 		}
-		return nil, &Error{Code: apperror.ConfigReadFailed, Message: err.Error()}
+		return nil, &Error{Code: apperror.ConfigReadFailed, Message: "Failed to read hosts"}
 	}
 	var file hostsFile
 	// Missing or non-array "hosts" is corrupt (matches the TS store); null is
@@ -286,7 +286,7 @@ func loadFile(path string) (*hostsFile, error) {
 // internal/knownhosts.Store.Remember).
 func (s *Store) persist(file *hostsFile) error {
 	if err := atomicfile.WriteJSON(s.path, file); err != nil {
-		return &Error{Code: apperror.ConfigWriteFailed, Message: err.Error()}
+		return &Error{Code: apperror.ConfigWriteFailed, Message: "Failed to write hosts"}
 	}
 	return nil
 }

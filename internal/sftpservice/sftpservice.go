@@ -653,53 +653,71 @@ func (s *Service) prepareUpload(ctx context.Context, sessionID, remoteDir, remot
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !useResolvedBase && remoteName == "" {
-		remoteName = path.Base(strings.ReplaceAll(localPath, "\\", "/"))
-	}
-	if !useResolvedBase && (remoteName == "" || remoteName == "/") {
-		return nil, errf(apperror.Unknown, "Upload name is invalid")
-	}
-	safe, err := localpathguard.ResolveExisting(localPath, s.home)
+	safe, resolvedName, total, err := s.resolveUploadSource(localPath, remoteName, useResolvedBase)
 	if err != nil {
 		return nil, err
 	}
+	ss, client, target, local, err := s.openUploadTarget(sessionID, remoteDir, resolvedName, safe)
+	if err != nil {
+		return nil, err
+	}
+	return &uploadPlan{
+		ss:      ss,
+		client:  client,
+		local:   local,
+		name:    resolvedName,
+		target:  target,
+		tmpName: path.Join(path.Dir(target), ".nodeshell-upload-"+s.uuid()),
+		total:   total,
+	}, nil
+}
+
+func (s *Service) resolveUploadSource(localPath, remoteName string, useResolvedBase bool) (string, string, int64, error) {
+	if !useResolvedBase {
+		if remoteName == "" {
+			remoteName = path.Base(strings.ReplaceAll(localPath, "\\", "/"))
+		}
+		if remoteName == "" || remoteName == "/" {
+			return "", "", 0, errf(apperror.Unknown, "Upload name is invalid")
+		}
+	}
+	safe, err := localpathguard.ResolveExisting(localPath, s.home)
+	if err != nil {
+		return "", "", 0, err
+	}
 	info, err := os.Stat(safe)
 	if err != nil {
-		return nil, errf(apperror.Unknown, "Failed to inspect the local file")
+		return "", "", 0, errf(apperror.Unknown, "Failed to inspect the local file")
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errf(apperror.Unknown, "Upload source is not a regular file")
+		return "", "", 0, errf(apperror.Unknown, "Upload source is not a regular file")
 	}
 	if useResolvedBase {
 		remoteName = filepath.Base(safe)
 		if remoteName == "" || remoteName == "/" {
-			return nil, errf(apperror.Unknown, "Upload name is invalid")
+			return "", "", 0, errf(apperror.Unknown, "Upload name is invalid")
 		}
 	}
+	return safe, remoteName, info.Size(), nil
+}
+
+func (s *Service) openUploadTarget(sessionID, remoteDir, remoteName, safe string) (*Session, sshclient.SFTPClient, string, *os.File, error) {
 	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", nil, err
 	}
 	if remoteDir == "" {
 		remoteDir = cwd
 	}
 	target, err := resolveMutable(ss, client, JoinRemote(remoteDir, remoteName))
 	if err != nil {
-		return nil, err
+		return nil, nil, "", nil, err
 	}
 	local, err := os.Open(safe)
 	if err != nil {
-		return nil, errf(apperror.Unknown, "Failed to open the local file")
+		return nil, nil, "", nil, errf(apperror.Unknown, "Failed to open the local file")
 	}
-	return &uploadPlan{
-		ss:      ss,
-		client:  client,
-		local:   local,
-		name:    remoteName,
-		target:  target,
-		tmpName: path.Join(path.Dir(target), ".nodeshell-upload-"+s.uuid()),
-		total:   info.Size(),
-	}, nil
+	return ss, client, target, local, nil
 }
 
 func (s *Service) executeUpload(ctx context.Context, plan *uploadPlan, onRead func(int), onFinalizing func()) error {

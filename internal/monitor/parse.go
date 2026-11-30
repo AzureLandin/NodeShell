@@ -213,29 +213,8 @@ var (
 func parseProcessList(text string) []MonitorProcess {
 	out := make([]MonitorProcess, 0)
 	for _, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || procHeaderRe.MatchString(line) {
-			continue
-		}
-		// rss= pcpu= comm= → "12345  1.7 sshd"
-		if m := procRSSRe.FindStringSubmatch(line); m != nil {
-			rssKb, e1 := strconv.ParseInt(m[1], 10, 64)
-			cpu, e2 := strconv.ParseFloat(m[2], 64)
-			command := strings.TrimSpace(m[3])
-			if e1 == nil && e2 == nil && command != "" && !selfProcRe.MatchString(command) {
-				out = append(out, MonitorProcess{MemBytes: rssKb * 1024, CPUPercent: cpu, Command: command})
-			}
-			continue
-		}
-		// ps aux → USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
-		aux := strings.Fields(line)
-		if len(aux) >= 11 && auxPidRe.MatchString(aux[1]) && auxCpuRe.MatchString(aux[2]) {
-			cpu, e2 := strconv.ParseFloat(aux[2], 64)
-			rssKb, e1 := strconv.ParseInt(aux[5], 10, 64)
-			command := strings.Join(aux[10:], " ")
-			if e1 == nil && e2 == nil && command != "" {
-				out = append(out, MonitorProcess{MemBytes: rssKb * 1024, CPUPercent: cpu, Command: command})
-			}
+		if proc, ok := parseProcessLine(raw); ok {
+			out = append(out, proc)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -248,6 +227,34 @@ func parseProcessList(text string) []MonitorProcess {
 		out = out[:5]
 	}
 	return out
+}
+
+func parseProcessLine(raw string) (MonitorProcess, bool) {
+	line := strings.TrimSpace(raw)
+	if line == "" || procHeaderRe.MatchString(line) {
+		return MonitorProcess{}, false
+	}
+	// rss= pcpu= comm= → "12345  1.7 sshd"
+	if m := procRSSRe.FindStringSubmatch(line); m != nil {
+		rssKb, e1 := strconv.ParseInt(m[1], 10, 64)
+		cpu, e2 := strconv.ParseFloat(m[2], 64)
+		command := strings.TrimSpace(m[3])
+		if e1 == nil && e2 == nil && command != "" && !selfProcRe.MatchString(command) {
+			return MonitorProcess{MemBytes: rssKb * 1024, CPUPercent: cpu, Command: command}, true
+		}
+		return MonitorProcess{}, false
+	}
+	// ps aux → USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
+	aux := strings.Fields(line)
+	if len(aux) >= 11 && auxPidRe.MatchString(aux[1]) && auxCpuRe.MatchString(aux[2]) {
+		cpu, e2 := strconv.ParseFloat(aux[2], 64)
+		rssKb, e1 := strconv.ParseInt(aux[5], 10, 64)
+		command := strings.Join(aux[10:], " ")
+		if e1 == nil && e2 == nil && command != "" {
+			return MonitorProcess{MemBytes: rssKb * 1024, CPUPercent: cpu, Command: command}, true
+		}
+	}
+	return MonitorProcess{}, false
 }
 
 // sectionMarkerRe matches a section header; the optional newline belongs to

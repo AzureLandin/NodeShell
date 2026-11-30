@@ -228,7 +228,7 @@ func renderTranscript(msgs []chatMessage) string {
 // tools attached, and with the cheapest reasoning effort the configuration
 // allows.
 func (s *Service) summarize(ctx context.Context, cfg Config, prefix []chatMessage, window int) string {
-	if len(prefix) == 0 {
+	if len(prefix) == 0 || ctx.Err() != nil {
 		return ""
 	}
 	summaryCfg := cfg
@@ -238,25 +238,25 @@ func (s *Service) summarize(ctx context.Context, cfg Config, prefix []chatMessag
 		return ""
 	}
 	limit := summaryBudget(window)
-	ctx, cancel := context.WithTimeout(ctx, s.summaryDeadline())
+	sumCtx, cancel := context.WithTimeout(ctx, s.summaryDeadline())
 	defer cancel()
 
-	out, err := chatModel.Generate(ctx, []*schema.Message{
+	out, err := chatModel.Generate(sumCtx, []*schema.Message{
 		schema.SystemMessage(summaryInstruction),
 		schema.UserMessage(renderTranscript(prefix)),
 	})
-	if err != nil && reasoningRejected(err) && summaryCfg.ThinkingStrength != ThinkingAuto {
+	if err != nil && ctx.Err() == nil && reasoningRejected(err) && summaryCfg.ThinkingStrength != ThinkingAuto {
 		// The provider does not know the reasoning parameter: ask again
 		// without it.
 		summaryCfg.ThinkingStrength = ThinkingAuto
-		if retry, retryErr := s.model(ctx, summaryCfg); retryErr == nil {
-			out, err = retry.Generate(ctx, []*schema.Message{
+		if retry, retryErr := s.model(sumCtx, summaryCfg); retryErr == nil {
+			out, err = retry.Generate(sumCtx, []*schema.Message{
 				schema.SystemMessage(summaryInstruction),
 				schema.UserMessage(renderTranscript(prefix)),
 			})
 		}
 	}
-	if err != nil || out == nil {
+	if ctx.Err() != nil || err != nil || out == nil {
 		return ""
 	}
 	text := strings.TrimSpace(out.Content)
@@ -264,7 +264,7 @@ func (s *Service) summarize(ctx context.Context, cfg Config, prefix []chatMessag
 		return ""
 	}
 	if maxChars := limit * charsPerToken; maxChars > 0 && len(text) > maxChars {
-		text = strings.TrimSpace(text[:maxChars]) + "…"
+		text = strings.TrimSpace(truncateUTF8Bytes(text, maxChars)) + "…"
 	}
 	return summaryPrefix + "\n" + text
 }
@@ -336,7 +336,7 @@ func fallbackSummary(prefix []chatMessage, window int) string {
 // off: that is the legacy behaviour, where only the plain history cap
 // applies.
 func (s *Service) prepareContext(ctx context.Context, sessionID, title string, cfg Config, c *conversation) {
-	if !compressionEnabled(cfg) {
+	if !compressionEnabled(cfg) || ctx.Err() != nil {
 		return
 	}
 	instruction := systemPrompt(title)
@@ -345,7 +345,7 @@ func (s *Service) prepareContext(ctx context.Context, sessionID, title string, c
 		return
 	}
 	compressed := s.compress(ctx, cfg, instruction, history)
-	if len(compressed) == 0 {
+	if ctx.Err() != nil || len(compressed) == 0 {
 		return
 	}
 	s.mu.Lock()
@@ -369,7 +369,11 @@ func (s *Service) compress(ctx context.Context, cfg Config, instruction string, 
 		// Nothing older to compact: only the cap can help.
 		return trimHistory(history)
 	}
-	compressed := append([]chatMessage{{Role: roleSystem, Content: s.summaryOf(ctx, cfg, prefix, window)}}, keep...)
+	summary := s.summaryOf(ctx, cfg, prefix, window)
+	if ctx.Err() != nil {
+		return nil
+	}
+	compressed := append([]chatMessage{{Role: roleSystem, Content: summary}}, keep...)
 	if !overBudget(instruction, compressed, window) {
 		return compressed
 	}
@@ -377,7 +381,11 @@ func (s *Service) compress(ctx context.Context, cfg Config, instruction string, 
 	// Still over budget: compact the remainder again, harder.
 	prefix, keep = splitForCompression(compressed, keepRecentMessages/2, 1)
 	if len(prefix) > 0 {
-		compressed = append([]chatMessage{{Role: roleSystem, Content: s.summaryOf(ctx, cfg, prefix, window)}}, keep...)
+		summary = s.summaryOf(ctx, cfg, prefix, window)
+		if ctx.Err() != nil {
+			return nil
+		}
+		compressed = append([]chatMessage{{Role: roleSystem, Content: summary}}, keep...)
 		if !overBudget(instruction, compressed, window) {
 			return compressed
 		}
@@ -395,8 +403,14 @@ func (s *Service) compress(ctx context.Context, cfg Config, instruction string, 
 // summaryOf summarises a prefix, falling back to a deterministic truncation
 // when the provider cannot answer.
 func (s *Service) summaryOf(ctx context.Context, cfg Config, prefix []chatMessage, window int) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	if summary := s.summarize(ctx, cfg, prefix, window); summary != "" {
 		return summary
+	}
+	if ctx.Err() != nil {
+		return ""
 	}
 	return fallbackSummary(prefix, window)
 }

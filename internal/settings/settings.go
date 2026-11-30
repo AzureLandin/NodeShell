@@ -227,7 +227,7 @@ func (s *Store) get() (AppSettings, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return Defaults, nil
 		}
-		return AppSettings{}, &Error{Code: apperror.ConfigReadFailed, Message: err.Error()}
+		return AppSettings{}, &Error{Code: apperror.ConfigReadFailed, Message: "Failed to read settings"}
 	}
 	file, err := parseFile(raw)
 	if err != nil {
@@ -307,7 +307,7 @@ func applyPatch(current AppSettings, patch Patch) rawValues {
 
 func (s *Store) write(data AppSettings) error {
 	if err := atomicfile.WriteJSON(s.path, data); err != nil {
-		return &Error{Code: apperror.ConfigWriteFailed, Message: err.Error()}
+		return &Error{Code: apperror.ConfigWriteFailed, Message: "Failed to write settings"}
 	}
 	return nil
 }
@@ -707,14 +707,17 @@ func jsStringToNumber(raw json.RawMessage) float64 {
 	if s == "-Infinity" {
 		return math.Inf(-1)
 	}
-	if len(s) > 2 && (s[:2] == "0x" || s[:2] == "0X") {
-		return bigIntToFloat(s[2:], 16)
-	}
-	if len(s) > 2 && (s[:2] == "0b" || s[:2] == "0B") {
-		return bigIntToFloat(s[2:], 2)
-	}
-	if len(s) > 2 && (s[:2] == "0o" || s[:2] == "0O") {
-		return bigIntToFloat(s[2:], 8)
+	// JS accepts 0x/0b/0o literals case-insensitively; one table loop keeps
+	// the prefix handling identical without three separate branches.
+	for _, p := range [...]struct {
+		prefix string
+		base   int
+	}{
+		{"0x", 16}, {"0b", 2}, {"0o", 8},
+	} {
+		if len(s) > len(p.prefix) && strings.EqualFold(s[:len(p.prefix)], p.prefix) {
+			return bigIntToFloat(s[len(p.prefix):], p.base)
+		}
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {

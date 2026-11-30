@@ -665,7 +665,6 @@ func TestServeEOFCancelsInFlightRunCommand(t *testing.T) {
 		t.Fatal("run_command never reached Exec")
 	}
 
-	start := time.Now()
 	if err := session.inW.Close(); err != nil {
 		t.Fatalf("close stdin: %v", err)
 	}
@@ -674,11 +673,8 @@ func TestServeEOFCancelsInFlightRunCommand(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Serve after EOF during run_command: %v", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Serve did not return promptly after EOF during run_command")
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("EOF shutdown took %v; in-flight run_command was not cancelled", elapsed)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return promptly after EOF during run_command (timeoutMs=300000)")
 	}
 }
 

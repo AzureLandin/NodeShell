@@ -238,3 +238,34 @@ func TestUnrelatedProviderFailureIsNotRetried(t *testing.T) {
 		t.Fatalf("requests = %d, want one: an unrelated failure is not retried", len(bodies))
 	}
 }
+
+// Regression: when ThinkingStrength is already ThinkingAuto, a reasoning
+// rejection from the provider must not trigger a duplicate identical request.
+func TestThinkingAutoDoesNotRetryOnReasoningRejection(t *testing.T) {
+	prov := &providerServer{
+		status: http.StatusBadRequest,
+		body:   `{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}`,
+	}
+	srv := httptest.NewServer(prov)
+	defer srv.Close()
+
+	sink := &recSink{}
+	svc := New(Deps{Tools: &fakeTools{}, Sink: sink})
+	defer svc.DisposeAll()
+
+	cfg := Config{
+		BaseURL:          srv.URL + "/v1",
+		Model:            "test-model",
+		APIKey:           "sk-test-key",
+		ThinkingStrength: ThinkingAuto,
+	}
+	if err := svc.Prompt("s1", "host", "hello", cfg); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	waitFor(t, "the run to close", func() bool { return sink.count(EventDone) == 1 })
+
+	_, _, bodies := prov.recorded()
+	if len(bodies) != 1 {
+		t.Fatalf("requests = %d, want 1 (ThinkingAuto must not retry on reasoningRejected)", len(bodies))
+	}
+}

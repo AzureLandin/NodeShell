@@ -36,10 +36,12 @@ func (s *Service) runEino(ctx context.Context, sessionID, title string, cfg Conf
 	if err == nil {
 		return produced, nil
 	}
-	// Only a run that produced nothing is retried: nothing was executed and
-	// the transcript is untouched, so the second attempt starts from the
-	// same place.
-	if len(produced) > 0 || !reasoningRejected(err) {
+	// Only a run that produced nothing and explicitly asked for a reasoning
+	// level is retried: nothing was executed and the transcript is untouched,
+	// so the second attempt starts from the same place. When ThinkingStrength
+	// is already auto, no reasoning parameter was sent, so retrying would
+	// repeat the same failing request.
+	if len(produced) > 0 || reasoningEffort(cfg.ThinkingStrength) == "" || !reasoningRejected(err) {
 		return produced, mapRunError(err, cfg, s.maxIterations())
 	}
 	fallback := cfg
@@ -104,11 +106,14 @@ func (s *Service) runEinoAttempt(ctx context.Context, sessionID, title string, c
 		return nil, errf(apperror.Unknown, "Agent could not be started")
 	}
 
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	defer attemptCancel()
+
+	runner := adk.NewRunner(attemptCtx, adk.RunnerConfig{
 		Agent:           einoAgent,
 		EnableStreaming: true,
 	})
-	iter := runner.Run(ctx, history)
+	iter := runner.Run(attemptCtx, history)
 
 	var produced []chatMessage
 	for {
@@ -117,6 +122,8 @@ func (s *Service) runEinoAttempt(ctx context.Context, sessionID, title string, c
 			break
 		}
 		if event.Err != nil {
+			attemptCancel()
+			drainIter(iter)
 			return produced, event.Err
 		}
 		if event.Output == nil || event.Output.MessageOutput == nil {
@@ -127,10 +134,22 @@ func (s *Service) runEinoAttempt(ctx context.Context, sessionID, title string, c
 			produced = append(produced, fromSchemaMessage(msg))
 		}
 		if msgErr != nil {
+			attemptCancel()
+			drainIter(iter)
 			return produced, msgErr
 		}
 	}
 	return produced, nil
+}
+
+// drainIter consumes remaining events after attemptCancel so the runner's
+// background goroutine settles before runEinoAttempt returns.
+func drainIter(iter *adk.AsyncIterator[*adk.AgentEvent]) {
+	for {
+		if _, ok := iter.Next(); !ok {
+			return
+		}
+	}
 }
 
 // modelInput splits the transcript into the instruction and the messages the

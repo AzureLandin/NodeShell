@@ -4,9 +4,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"nodeshell/internal/apperror"
 )
+
+// defaultNativeTimeout bounds a native prompt so a dialog backend that never
+// returns cannot pin the MCP process forever.
+const defaultNativeTimeout = 5 * time.Minute
 
 func cancelWrap(cause error) error {
 	if cause == nil {
@@ -20,40 +25,52 @@ func cancelWrap(cause error) error {
 
 // PromptFunc is the native-dialog seam. Production uses platformPrompt
 // (MessageBox / osascript / zenity); tests inject a fake so a `go test`
-// never pops a real window.
-type PromptFunc func(req Request) Decision
+// never pops a real window. ctx is cancelled when Ask's parent is cancelled or
+// its timeout elapses: macOS/Linux kill the dialog subprocess via
+// exec.CommandContext, while Windows cannot dismiss MessageBoxW and Ask
+// simply stops waiting on it.
+type PromptFunc func(ctx context.Context, req Request) Decision
 
 // NativeGate prompts with a blocking OS dialog. Used only by --mcp when
 // mcpPermissionMode is local (the process has no WebView). Yes is allow-once;
 // No (or a missing dialog backend) is deny. external mode never constructs it.
+// Timeout bounds one prompt; <=0 selects defaultNativeTimeout.
 type NativeGate struct {
-	Prompt PromptFunc
+	Timeout time.Duration
+	Prompt  PromptFunc
 }
 
-// Ask runs the native dialog. ctx cancellation cannot dismiss MessageBox /
-// osascript, but a cancelled ctx still fails closed with a CANCELLED coded
-// error if it wins the race after the dialog returns.
+// Ask runs the native dialog with a bounded context. macOS/Linux terminate the
+// dialog subprocess via exec.CommandContext on cancellation; Windows cannot
+// interrupt MessageBoxW, but Ask unblocks on ctx cancellation either way and
+// fails closed with a CANCELLED coded error.
 func (g *NativeGate) Ask(ctx context.Context, req Request) (Decision, error) {
 	if err := ctx.Err(); err != nil {
 		return DecisionDeny, cancelWrap(err)
 	}
+	timeout := g.Timeout
+	if timeout <= 0 {
+		timeout = defaultNativeTimeout
+	}
+	promptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	prompt := g.Prompt
 	if prompt == nil {
 		prompt = platformPrompt
 	}
 	done := make(chan Decision, 1)
-	go func() { done <- prompt(req) }()
+	go func() { done <- prompt(promptCtx, req) }()
 	select {
 	case d := <-done:
-		if err := ctx.Err(); err != nil {
+		if err := promptCtx.Err(); err != nil {
 			return DecisionDeny, cancelWrap(err)
 		}
 		if d == DecisionAllowOnce || d == DecisionAllowSession {
 			return d, nil
 		}
 		return DecisionDeny, nil
-	case <-ctx.Done():
-		return DecisionDeny, cancelWrap(ctx.Err())
+	case <-promptCtx.Done():
+		return DecisionDeny, cancelWrap(promptCtx.Err())
 	}
 }
 
