@@ -3,7 +3,10 @@
 // map a rejected call back onto AppError.code.
 package apperror
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Codes are the stable identifiers the frontend recognises (SSH_CODES in
 // src/shared/ipc-error.ts is the authoritative list). Domain errors carry one
@@ -40,6 +43,44 @@ type Coded interface {
 	ErrorCode() string
 }
 
+// Error is a general coded domain error with an optional wrapped cause.
+type Error struct {
+	Code    string
+	Message string
+	cause   error
+}
+
+func (e *Error) Error() string { return e.Message }
+
+func (e *Error) ErrorCode() string { return e.Code }
+
+func (e *Error) Unwrap() error { return e.cause }
+
+// New returns a coded Error with code and message.
+func New(code, msg string) error {
+	return &Error{Code: code, Message: msg}
+}
+
+// Errorf returns a coded Error with a formatted message.
+func Errorf(code, format string, args ...any) error {
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+// Wrap returns a coded Error wrapping cause.
+func Wrap(code, msg string, cause error) error {
+	return &Error{Code: code, Message: msg, cause: cause}
+}
+
+// CodeOf extracts the machine-readable error code from err, or "" if err is
+// nil or does not implement Coded.
+func CodeOf(err error) string {
+	var coded Coded
+	if errors.As(err, &coded) {
+		return coded.ErrorCode()
+	}
+	return ""
+}
+
 // Format encodes err for the Wails frontend as
 // "NODESHELL_ERR:<CODE>:<message>", which parseIpcThrownError in
 // src/shared/ipc-error.ts splits back into code and message. The message part
@@ -49,10 +90,9 @@ func Format(err error) any {
 	if err == nil {
 		return "NODESHELL_ERR:" + Unknown + ":Unknown error"
 	}
-	var coded Coded
-	code := Unknown
-	if errors.As(err, &coded) && knownCode(coded.ErrorCode()) {
-		code = coded.ErrorCode()
+	code := CodeOf(err)
+	if !knownCode(code) {
+		code = Unknown
 	}
 	return "NODESHELL_ERR:" + code + ":" + err.Error()
 }
