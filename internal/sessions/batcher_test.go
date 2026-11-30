@@ -926,3 +926,62 @@ func TestBatcherHardCapFixedAndAdaptiveNoLoss(t *testing.T) {
 		}
 	}
 }
+
+func TestBatcherCloseFullQueueLargePendingNoDropOrDeadlock(t *testing.T) {
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var once sync.Once
+	c := &collector{}
+
+	b := startBatcher(&outputBatcher{
+		interval:   time.Hour,
+		threshold:  1024, // high threshold so pending can accumulate without flushing
+		maxBatch:   16,
+		maxBatches: 2,
+		emit: func(data []byte) {
+			once.Do(func() {
+				close(firstEntered)
+				<-releaseFirst
+			})
+			c.emit(data)
+		},
+		done: make(chan struct{}),
+	})
+
+	// Seed queue with 2 batches + park the worker on the first batch.
+	b.mu.Lock()
+	b.enqueueLocked([]byte("0000"))
+	b.enqueueLocked([]byte("1111"))
+	b.enqueueLocked([]byte("2222"))
+	// Add pending bytes exceeding maxBatches * maxBatch (2 * 16 = 32 bytes).
+	tail := []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz")
+	b.pending = append(b.pending, tail...)
+	b.mu.Unlock()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not enter sink")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		b.Close()
+		close(closeDone)
+	}()
+
+	// Let Close() park in waitForQueueCapacityLocked(true), then unblock the slow sink.
+	time.Sleep(20 * time.Millisecond)
+	close(releaseFirst)
+
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close deadlocked with full queue and large pending buffer")
+	}
+
+	want := "000011112222" + string(tail)
+	if got := c.all(); got != want {
+		t.Fatalf("delivered = %q, want %q", got, want)
+	}
+}

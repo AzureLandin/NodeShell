@@ -249,8 +249,13 @@ func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOption
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	connectID := m.uuid()
 	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		return ConnectResult{}, &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
+	}
 	m.inflight[connectID] = cancel
 	m.mu.Unlock()
 	defer func() {
@@ -612,9 +617,8 @@ func (s *Session) disposeQuiet() {
 
 // errorCode extracts a stable code from any error (typed Error or plain).
 func errorCode(err error) string {
-	var coded interface{ ErrorCode() string }
-	if errors.As(err, &coded) {
-		return coded.ErrorCode()
+	if code := apperror.CodeOf(err); code != "" {
+		return code
 	}
 	return apperror.Unknown
 }

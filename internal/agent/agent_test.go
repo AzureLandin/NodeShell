@@ -1626,3 +1626,95 @@ func TestProviderErrorRedactsKeyAndCodesTheFailure(t *testing.T) {
 		t.Fatalf("a failed run must still close with one done event, got %d", sink.count(EventDone))
 	}
 }
+
+type doneNotifySink struct {
+	recSink
+	onDone func()
+}
+
+func (s *doneNotifySink) Emit(name string, payload any) {
+	s.recSink.Emit(name, payload)
+	if name == EventDone && s.onDone != nil {
+		s.onDone()
+	}
+}
+
+// Regression: starting a new Prompt immediately when EventDone fires must not
+// cause the finishing run's defer to close the new run's done channel.
+func TestRapidPromptAfterDoneNoPanic(t *testing.T) {
+	const iterations = 10
+	turns := make([]fakeTurn, iterations)
+	for i := range turns {
+		turns[i] = fakeTurn{chunks: []string{"ok"}}
+	}
+	mdl := &fakeModel{turns: turns}
+	var svc *Service
+	doneCh := make(chan struct{})
+	var count int
+	var mu sync.Mutex
+	sink := &doneNotifySink{}
+	sink.onDone = func() {
+		mu.Lock()
+		count++
+		n := count
+		mu.Unlock()
+		if n < iterations {
+			go func() {
+				_ = svc.Prompt("s1", "host", "next", Config{BaseURL: "http://example", Model: "m", APIKey: "sk-test"})
+			}()
+		} else {
+			close(doneCh)
+		}
+	}
+	svc = New(Deps{
+		Tools: &fakeTools{},
+		Sink:  sink,
+		Model: func(context.Context, Config) (model.ToolCallingChatModel, error) { return mdl, nil },
+	})
+	defer svc.DisposeAll()
+
+	if err := svc.Prompt("s1", "host", "first", Config{BaseURL: "http://example", Model: "m", APIKey: "sk-test"}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %d rapid prompts; got %d", iterations, sink.count(EventDone))
+	}
+}
+
+// Regression: Clear() followed immediately by DisposeAll() must still join the
+// detached in-flight run before DisposeAll returns.
+func TestClearThenDisposeAllJoinsDetachedRun(t *testing.T) {
+	park := make(chan struct{})
+	h := newHarness(t, []fakeTurn{
+		{calls: []schema.ToolCall{toolCallFor("call_1", toolBash, `{"command":"sleep"}`)}},
+	}, nil)
+	h.tools.park = park
+
+	if err := h.prompt("s1", "host", "hold"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	waitFor(t, "the run to start", func() bool { return len(h.tools.recorded()) > 0 })
+
+	h.svc.Clear("s1")
+
+	disposeDone := make(chan struct{})
+	go func() {
+		h.svc.DisposeAll()
+		close(disposeDone)
+	}()
+
+	select {
+	case <-disposeDone:
+		t.Fatal("DisposeAll returned while detached run was still parked")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(park)
+	select {
+	case <-disposeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("DisposeAll did not return after detached run unparked")
+	}
+}

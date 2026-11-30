@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -150,7 +151,7 @@ func TestManagerConnectUnknownHost(t *testing.T) {
 // and disconnect ends with exactly one session:closed.
 func TestManagerConnectDataAndClosedEvents(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return user == "user" && pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
 	hostID := addHost(t, h, "lab", srv.Addr, "user")
@@ -200,7 +201,7 @@ func TestManagerDisconnectUnknownIsNoOp(t *testing.T) {
 // fail observably.
 func TestManagerWriteAfterDisconnectIsSessionNotFound(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
 	hostID := addHost(t, h, "lab", srv.Addr, "user")
@@ -226,9 +227,9 @@ func TestManagerWriteAfterDisconnectIsSessionNotFound(t *testing.T) {
 // connect while leaving established sessions fully usable.
 func TestManagerCancelConnectAllInflight(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	stall := sshtest.New(t)
-	stall.StallHandshake = true
+	stall.SetStallHandshake(true)
 
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
@@ -277,7 +278,7 @@ func TestManagerCancelConnectAllInflight(t *testing.T) {
 // unknown key never pollutes the trust store.
 func TestManagerHostKeyTrustTiming(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return pass == "secret" }
+	srv.SetPasswordOK(func(user, pass string) bool { return pass == "secret" })
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
 	hostID := addHost(t, h, "lab", srv.Addr, "user")
@@ -318,9 +319,9 @@ func TestManagerHostKeyTrustTiming(t *testing.T) {
 // session:closed exactly once.
 func TestManagerClosedOnce(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	// Server closes the shell immediately once the shell request lands.
-	srv.OnShell = func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		shellSeen := make(chan struct{})
 		go func() {
 			defer close(shellSeen)
@@ -334,7 +335,7 @@ func TestManagerClosedOnce(t *testing.T) {
 		<-shellSeen
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		_ = ch.Close()
-	}
+	})
 
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
@@ -363,10 +364,10 @@ func TestManagerClosedOnce(t *testing.T) {
 // TestManagerResizeForwardsWindowChange through the manager.
 func TestManagerResizeForwardsWindowChange(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sizes := make(chan [2]int, 8)
 	exited := make(chan struct{})
-	srv.OnShell = sshtest.SizeShell(sizes, exited)
+	srv.SetOnShell(sshtest.SizeShell(sizes, exited))
 
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
@@ -399,8 +400,8 @@ func TestManagerResizeForwardsWindowChange(t *testing.T) {
 // frontend intact (never U+FFFD) through the manager's batcher.
 func TestManagerUTF8AcrossReads(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnShell = func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		go func() {
 			for req := range reqs {
 				_ = req.Reply(req.Type == "pty-req" || req.Type == "shell" || req.Type == "exec", nil)
@@ -415,7 +416,7 @@ func TestManagerUTF8AcrossReads(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		_ = ch.Close()
-	}
+	})
 
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
@@ -447,7 +448,7 @@ func TestManagerUTF8AcrossReads(t *testing.T) {
 // closing one session never affects the other.
 func TestManagerTwoSessionsIndependent(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
 	hostID := addHost(t, h, "lab", srv.Addr, "user")
@@ -482,9 +483,9 @@ func TestManagerTwoSessionsIndependent(t *testing.T) {
 // and cancels in-flight connects.
 func TestManagerDisposeAllQuiet(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	stall := sshtest.New(t)
-	stall.StallHandshake = true
+	stall.SetStallHandshake(true)
 
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
@@ -696,7 +697,7 @@ func TestManagerDisposeAllRejectsLateConnect(t *testing.T) {
 // torn down must work — no per-session state may leak into the next one.
 func TestManagerReconnectAfterDisconnect(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
 	hostID := addHost(t, h, "lab", srv.Addr, "user")
@@ -728,8 +729,8 @@ func TestManagerReconnectAfterDisconnect(t *testing.T) {
 // command's stdout without touching the interactive PTY.
 func TestManagerExecReturnsOutput(t *testing.T) {
 	srv := sshtest.New(t)
-	srv.PasswordOK = func(user, pass string) bool { return true }
-	srv.OnExec = sshtest.EchoExec
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.EchoExec)
 	sink := &recordSink{}
 	m, h, k := newTestManager(t, t.TempDir(), sink)
 	hostID := addHost(t, h, "lab", srv.Addr, "user")
@@ -1212,4 +1213,25 @@ func TestConnectDuringDisposeAllWorkerExits(t *testing.T) {
 	// Attempt connect: should be cancelled and batcher worker must exit cleanly
 	_, err := m.Connect(context.Background(), hostID, ConnectOptions{Password: "pw"})
 	assertErrorCode(t, err, apperror.Cancelled)
+}
+
+func TestConnectAfterDisposeAllSkipsDialer(t *testing.T) {
+	h := hosts.New(t.TempDir())
+	hostID := addHost(t, h, "srv", "127.0.0.1:22", "user")
+
+	var dialCalled atomic.Bool
+	m := New(Deps{
+		Hosts: h,
+		Connector: ConnectorFunc(func(ctx context.Context, opts sshclient.Options) (Conn, error) {
+			dialCalled.Store(true)
+			return nil, errors.New("unexpected dial")
+		}),
+	})
+
+	m.DisposeAll()
+	_, err := m.Connect(context.Background(), hostID, ConnectOptions{Password: "pw"})
+	assertErrorCode(t, err, apperror.Cancelled)
+	if dialCalled.Load() {
+		t.Fatal("Connector must not be called after DisposeAll")
+	}
 }

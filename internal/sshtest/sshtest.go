@@ -27,7 +27,6 @@ import (
 // Server is a single-host SSH test server.
 type Server struct {
 	ln       net.Listener
-	config   *ssh.ServerConfig
 	hostKey  ssh.PublicKey
 	hostKeys []ssh.Signer
 	mu       sync.Mutex
@@ -35,61 +34,61 @@ type Server struct {
 	// Addr is the "127.0.0.1:port" dial target.
 	Addr string
 
-	// StallHandshake, when true, accepts TCP connections but never completes
+	// stallHandshake, when true, accepts TCP connections but never completes
 	// the SSH handshake, so clients hang until their own timeout/cancel.
-	StallHandshake bool
+	stallHandshake bool
 
-	// StallSessionOpen, when true, completes the handshake and auth but never
+	// stallSessionOpen, when true, completes the handshake and auth but never
 	// answers the session channel-open, so the client's NewSession hangs until
 	// its own deadline/cancel aborts the connection.
-	StallSessionOpen bool
+	stallSessionOpen bool
 
 	// sessionOpenDelay, when > 0, delays answering each session channel-open
-	// by this duration — the open then SUCCEEDS (unlike StallSessionOpen,
+	// by this duration — the open then SUCCEEDS (unlike stallSessionOpen,
 	// which never answers). Tests use it to make a client's NewSession resolve
 	// after the client already timed out, then assert the client closes the
 	// late session. Mutex-guarded; set via SetSessionOpenDelay.
 	sessionOpenDelay time.Duration
 
-	// StallPTY, when true, accepts the session channel but never reads its
+	// stallPTY, when true, accepts the session channel but never reads its
 	// requests, so the client's pty-req stays unanswered and RequestPty hangs
 	// until the client aborts.
-	StallPTY bool
+	stallPTY bool
 
-	// KeyboardQuestions / KeyboardEchos, when set, override the challenge sent
+	// keyboardQuestions / keyboardEchos, when set, override the challenge sent
 	// to the client (default ["Password: ", "Verification code: "] /
 	// [false, false]) so tests can exercise short echos arrays.
-	KeyboardQuestions []string
-	KeyboardEchos     []bool
+	keyboardQuestions []string
+	keyboardEchos     []bool
 
-	// PasswordOK, when set, accepts password auth iff it returns true.
-	PasswordOK func(user, pass string) bool
-	// KeyboardOK, when set, accepts keyboard-interactive auth. questions/
+	// passwordOK, when set, accepts password auth iff it returns true.
+	passwordOK func(user, pass string) bool
+	// keyboardOK, when set, accepts keyboard-interactive auth. questions/
 	// echos are the challenge the client received; answers are the replies.
-	KeyboardOK func(user string, questions []string, echos []bool, answers []string) bool
-	// PublicKeyOK, when set, accepts public-key auth for the key.
-	PublicKeyOK func(user string, key ssh.PublicKey) bool
+	keyboardOK func(user string, questions []string, echos []bool, answers []string) bool
+	// publicKeyOK, when set, accepts public-key auth for the key.
+	publicKeyOK func(user string, key ssh.PublicKey) bool
 
 	// authAttempts counts every authentication callback fired (any method),
 	// so tests can prove that a rejected host key prevented auth.
 	authAttempts int
 
-	// OnShell, when set, is called once per shell session with the channel
+	// onShell, when set, is called once per shell session with the channel
 	// and request stream. The default handler echoes stdin to stdout and
 	// exits 0. Tests use it to emit output (incl. split UTF-8), echo stderr,
 	// stall, or close remotely.
-	OnShell func(ch ssh.Channel, reqs <-chan *ssh.Request)
+	onShell func(ch ssh.Channel, reqs <-chan *ssh.Request)
 
-	// OnExec, when set, routes "exec" session requests to the handler with the
+	// onExec, when set, routes "exec" session requests to the handler with the
 	// parsed command (the request is replied ok first). Other session requests
-	// (pty-req/shell) still route to OnShell or the default echo shell, so a
+	// (pty-req/shell) still route to onShell or the default echo shell, so a
 	// server can serve both a terminal and exec channels on one connection.
-	OnExec func(ch ssh.Channel, reqs <-chan *ssh.Request, command string)
+	onExec func(ch ssh.Channel, reqs <-chan *ssh.Request, command string)
 
 	// sftpRoot, when set, makes every session channel answer the "sftp"
 	// subsystem with a real pkg/sftp server rooted at the directory. Shell
 	// requests on the same channel are refused (an SFTP client opens its own
-	// session channel). OnShell is ignored while sftpRoot is set.
+	// session channel). onShell is ignored while sftpRoot is set.
 	sftpRoot string
 	// sftpReadOnly, when set alongside sftpRoot, rejects every remote write
 	// (used to test upload/download failure paths).
@@ -116,51 +115,7 @@ func New(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("sshtest: host key signer: %v", err)
 	}
-	config := &ssh.ServerConfig{}
-	config.AddHostKey(signer)
-	s := &Server{config: config, hostKey: signer.PublicKey(), hostKeys: []ssh.Signer{signer}}
-	config.PasswordCallback = func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-		s.mu.Lock()
-		s.authAttempts++
-		s.mu.Unlock()
-		if s.PasswordOK != nil && s.PasswordOK(c.User(), string(pass)) {
-			return nil, nil
-		}
-		return nil, errAuth("password")
-	}
-	config.KeyboardInteractiveCallback = func(c ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
-		s.mu.Lock()
-		s.authAttempts++
-		s.mu.Unlock()
-		// Always run the challenge (INFO_REQUEST/INFO_RESPONSE) so the
-		// client's keyboard-interactive state machine stays in sync, even
-		// when the test has no KeyboardOK expectation.
-		questions := s.KeyboardQuestions
-		if questions == nil {
-			questions = []string{"Password: ", "Verification code: "}
-		}
-		echos := s.KeyboardEchos
-		if echos == nil {
-			echos = []bool{false, false}
-		}
-		answers, err := client("user", "", questions, echos)
-		if err != nil {
-			return nil, err
-		}
-		if s.KeyboardOK != nil && s.KeyboardOK(c.User(), questions, echos, answers) {
-			return nil, nil
-		}
-		return nil, errAuth("keyboard-interactive")
-	}
-	config.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-		s.mu.Lock()
-		s.authAttempts++
-		s.mu.Unlock()
-		if s.PublicKeyOK != nil && s.PublicKeyOK(c.User(), key) {
-			return nil, nil
-		}
-		return nil, errAuth("publickey")
-	}
+	s := &Server{hostKey: signer.PublicKey(), hostKeys: []ssh.Signer{signer}}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -171,6 +126,126 @@ func New(t *testing.T) *Server {
 	go s.acceptLoop()
 	t.Cleanup(func() { _ = ln.Close() })
 	return s
+}
+
+func (s *Server) passwordCallback(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+	s.mu.Lock()
+	s.authAttempts++
+	fn := s.passwordOK
+	s.mu.Unlock()
+	if fn != nil && fn(c.User(), string(pass)) {
+		return nil, nil
+	}
+	return nil, errAuth("password")
+}
+
+func (s *Server) keyboardCallback(c ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+	s.mu.Lock()
+	s.authAttempts++
+	questions := append([]string(nil), s.keyboardQuestions...)
+	echos := append([]bool(nil), s.keyboardEchos...)
+	fn := s.keyboardOK
+	s.mu.Unlock()
+	// Always run the challenge (INFO_REQUEST/INFO_RESPONSE) so the
+	// client's keyboard-interactive state machine stays in sync, even
+	// when the test has no keyboardOK expectation.
+	if questions == nil {
+		questions = []string{"Password: ", "Verification code: "}
+	}
+	if echos == nil {
+		echos = []bool{false, false}
+	}
+	answers, err := client("user", "", questions, echos)
+	if err != nil {
+		return nil, err
+	}
+	if fn != nil && fn(c.User(), questions, echos, answers) {
+		return nil, nil
+	}
+	return nil, errAuth("keyboard-interactive")
+}
+
+func (s *Server) publicKeyCallback(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	s.mu.Lock()
+	s.authAttempts++
+	fn := s.publicKeyOK
+	s.mu.Unlock()
+	if fn != nil && fn(c.User(), key) {
+		return nil, nil
+	}
+	return nil, errAuth("publickey")
+}
+
+// SetStallHandshake configures whether acceptLoop leaves TCP connections open
+// without completing the SSH handshake.
+func (s *Server) SetStallHandshake(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stallHandshake = v
+}
+
+// SetStallSessionOpen configures whether handleConn drains channel-opens
+// without replying.
+func (s *Server) SetStallSessionOpen(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stallSessionOpen = v
+}
+
+// SetStallPTY configures whether serveSession leaves pty-req unanswered.
+func (s *Server) SetStallPTY(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stallPTY = v
+}
+
+// SetKeyboardQuestions overrides the challenge questions sent to clients.
+func (s *Server) SetKeyboardQuestions(questions []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyboardQuestions = append([]string(nil), questions...)
+}
+
+// SetKeyboardEchos overrides the challenge echo flags sent to clients.
+func (s *Server) SetKeyboardEchos(echos []bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyboardEchos = append([]bool(nil), echos...)
+}
+
+// SetPasswordOK sets the password authentication callback.
+func (s *Server) SetPasswordOK(fn func(user, pass string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.passwordOK = fn
+}
+
+// SetKeyboardOK sets the keyboard-interactive authentication callback.
+func (s *Server) SetKeyboardOK(fn func(user string, questions []string, echos []bool, answers []string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyboardOK = fn
+}
+
+// SetPublicKeyOK sets the public-key authentication callback.
+func (s *Server) SetPublicKeyOK(fn func(user string, key ssh.PublicKey) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.publicKeyOK = fn
+}
+
+// SetOnShell sets the shell session handler.
+func (s *Server) SetOnShell(fn func(ch ssh.Channel, reqs <-chan *ssh.Request)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onShell = fn
+}
+
+// SetOnExec sets the exec session handler.
+func (s *Server) SetOnExec(fn func(ch ssh.Channel, reqs <-chan *ssh.Request, command string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onExec = fn
 }
 
 // AuthAttempts returns how many authentication callbacks have fired.
@@ -205,7 +280,10 @@ func (s *Server) TotalSessionsOpened() int { return int(s.totalSessionsOpened.Lo
 // host key (same computation as sshclient.Fingerprint), so tests can
 // pre-seed a known-hosts store.
 func (s *Server) HostKeyFingerprint() string {
-	sum := sha256.Sum256(s.hostKey.Marshal())
+	s.mu.Lock()
+	hk := s.hostKey
+	s.mu.Unlock()
+	sum := sha256.Sum256(hk.Marshal())
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
@@ -223,7 +301,6 @@ func (s *Server) SetHostKey() {
 	s.mu.Lock()
 	s.hostKey = signer.PublicKey()
 	s.hostKeys = []ssh.Signer{signer}
-	s.config.AddHostKey(signer) // replaces the old key (same type)
 	s.mu.Unlock()
 }
 
@@ -247,7 +324,7 @@ func (s *Server) acceptLoop() {
 			return
 		}
 		s.mu.Lock()
-		stall := s.StallHandshake
+		stall := s.stallHandshake
 		s.mu.Unlock()
 		if stall {
 			// Leave the connection open without responding; the client's own
@@ -260,14 +337,25 @@ func (s *Server) acceptLoop() {
 }
 
 func (s *Server) handleConn(conn net.Conn) {
-	sconn, chans, reqs, err := ssh.NewServerConn(conn, s.config)
+	s.mu.Lock()
+	cfg := &ssh.ServerConfig{
+		PasswordCallback:            s.passwordCallback,
+		KeyboardInteractiveCallback: s.keyboardCallback,
+		PublicKeyCallback:           s.publicKeyCallback,
+	}
+	for _, hk := range s.hostKeys {
+		cfg.AddHostKey(hk)
+	}
+	s.mu.Unlock()
+
+	sconn, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
 		_ = conn.Close()
 		return
 	}
 	go ssh.DiscardRequests(reqs)
 	s.mu.Lock()
-	stall := s.StallSessionOpen
+	stall := s.stallSessionOpen
 	s.mu.Unlock()
 	if stall {
 		// Drain channel-opens without replying: the client's NewSession hangs
@@ -311,9 +399,9 @@ func (s *Server) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	s.activeSessions.Add(1)
 	defer s.activeSessions.Add(-1)
 	s.mu.Lock()
-	onShell := s.OnShell
-	onExec := s.OnExec
-	stallPTY := s.StallPTY
+	onShell := s.onShell
+	onExec := s.onExec
+	stallPTY := s.stallPTY
 	sftpRoot := s.sftpRoot
 	sftpReadOnly := s.sftpReadOnly
 	s.mu.Unlock()

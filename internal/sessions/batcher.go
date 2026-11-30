@@ -62,6 +62,7 @@ type outputBatcher struct {
 	timer        *time.Timer
 	timerSet     bool
 	closed       bool
+	drained      bool
 	discarded    bool
 	interval     time.Duration
 	threshold    int
@@ -171,7 +172,7 @@ func (b *outputBatcher) run() {
 	defer close(b.done)
 	for {
 		b.mu.Lock()
-		for len(b.queue) == 0 && !b.closed && !b.discarded {
+		for len(b.queue) == 0 && !b.drained && !b.discarded {
 			b.cond.Wait()
 		}
 		if b.discarded {
@@ -181,15 +182,19 @@ func (b *outputBatcher) run() {
 			b.mu.Unlock()
 			return
 		}
-		if len(b.queue) == 0 && b.closed {
+		if len(b.queue) == 0 && b.drained {
 			b.cond.Broadcast()
 			b.mu.Unlock()
 			return
 		}
 		chunk := b.queue[0]
+		b.queue[0] = nil
 		b.queue = b.queue[1:]
+		if len(b.queue) == 0 {
+			b.queue = nil
+		}
 		b.stats.queueLen.Store(int64(len(b.queue)))
-		b.cond.Broadcast() // wake up any Add waiting on maxBatches
+		b.cond.Broadcast() // wake up any Add or Close waiting on maxBatches
 		b.mu.Unlock()
 
 		// Deliver to sink outside mu without holding any lock. The sink must
@@ -351,6 +356,7 @@ func (b *outputBatcher) Close() {
 			b.enqueueLocked(out)
 		}
 	}
+	b.drained = true
 	b.cond.Broadcast()
 	b.mu.Unlock()
 

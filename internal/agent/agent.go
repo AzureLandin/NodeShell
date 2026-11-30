@@ -191,11 +191,12 @@ type Service struct {
 	execTimeout    time.Duration
 	requestTimeout time.Duration
 
-	// mu guards convs and closed. It is never held while an LLM request runs,
-	// a tool executes or an event is emitted.
-	mu     sync.Mutex
-	convs  map[string]*conversation
-	closed bool
+	// mu guards convs, detached and closed. It is never held while an LLM
+	// request runs, a tool executes or an event is emitted.
+	mu       sync.Mutex
+	convs    map[string]*conversation
+	detached map[string][]*conversation
+	closed   bool
 }
 
 // New builds a Service.
@@ -226,6 +227,7 @@ func New(d Deps) *Service {
 		execTimeout:    d.ExecTimeout,
 		requestTimeout: d.RequestTimeout,
 		convs:          make(map[string]*conversation),
+		detached:       make(map[string][]*conversation),
 	}
 	if factory != nil {
 		svc.model = factory
@@ -277,28 +279,44 @@ func (s *Service) Prompt(sessionID, title, text string, cfg Config) error {
 		}
 	}
 
-	s.mu.Lock()
-	if s.closed {
+	var c *conversation
+	var ctx context.Context
+	var cancel context.CancelFunc
+	var done chan struct{}
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return errf(apperror.Unknown, "Agent is shutting down")
+		}
+		if det := s.detached[sessionID]; len(det) > 0 {
+			waitList := append([]*conversation(nil), det...)
+			s.mu.Unlock()
+			for _, d := range waitList {
+				s.joinRun(d)
+			}
+			continue
+		}
+		c = s.convs[sessionID]
+		if c == nil {
+			c = &conversation{}
+			s.convs[sessionID] = c
+		}
+		if c.running {
+			s.mu.Unlock()
+			return errf(apperror.Unknown, "Agent is still working on the previous message")
+		}
+		ctx, cancel = context.WithCancel(context.Background())
+		done = make(chan struct{})
+		c.running = true
+		c.cancel = cancel
+		c.done = done
+		c.messages = trimHistory(append(c.messages, chatMessage{Role: roleUser, Content: prompt}))
 		s.mu.Unlock()
-		return errf(apperror.Unknown, "Agent is shutting down")
+		break
 	}
-	c := s.convs[sessionID]
-	if c == nil {
-		c = &conversation{}
-		s.convs[sessionID] = c
-	}
-	if c.running {
-		s.mu.Unlock()
-		return errf(apperror.Unknown, "Agent is still working on the previous message")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	c.running = true
-	c.cancel = cancel
-	c.done = make(chan struct{})
-	c.messages = trimHistory(append(c.messages, chatMessage{Role: roleUser, Content: prompt}))
-	s.mu.Unlock()
 
-	go s.run(ctx, cancel, sessionID, title, cfg, c)
+	go s.run(ctx, cancel, done, sessionID, title, cfg, c)
 	return nil
 }
 
@@ -318,8 +336,9 @@ func (s *Service) Abort(sessionID string) {
 
 // Clear detaches the session's conversation so an in-flight run cannot write
 // assistant/tool messages back into the transcript the user just emptied.
-// The next prompt starts from a fresh history; the detached run is cancelled
-// and its later events are dropped.
+// The next prompt starts from a fresh history; the detached run is cancelled,
+// tracked until it exits so Dispose/DisposeAll still join it, and its later
+// events are dropped.
 func (s *Service) Clear(sessionID string) {
 	s.mu.Lock()
 	old := s.convs[sessionID]
@@ -328,7 +347,11 @@ func (s *Service) Clear(sessionID string) {
 		return
 	}
 	s.convs[sessionID] = &conversation{}
-	cancel := old.cancel
+	var cancel context.CancelFunc
+	if old.running {
+		s.detached[sessionID] = append(s.detached[sessionID], old)
+		cancel = old.cancel
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -342,8 +365,13 @@ func (s *Service) Dispose(sessionID string) {
 	s.mu.Lock()
 	c := s.convs[sessionID]
 	delete(s.convs, sessionID)
+	det := s.detached[sessionID]
+	delete(s.detached, sessionID)
 	s.mu.Unlock()
-	joinRun(c)
+	s.joinRun(c)
+	for _, d := range det {
+		s.joinRun(d)
+	}
 }
 
 // DisposeAll cancels every run, joins the run goroutines, and drops every
@@ -357,38 +385,60 @@ func (s *Service) DisposeAll() {
 		old = append(old, c)
 		delete(s.convs, id)
 	}
+	for id, det := range s.detached {
+		old = append(old, det...)
+		delete(s.detached, id)
+	}
 	s.mu.Unlock()
 	for _, c := range old {
-		joinRun(c)
+		s.joinRun(c)
 	}
 }
 
 // joinRun cancels an in-flight run and waits for its goroutine so callers
 // such as DisposeAll do not tear down SSH under a live tool call.
-func joinRun(c *conversation) {
+func (s *Service) joinRun(c *conversation) {
 	if c == nil {
 		return
 	}
-	if c.cancel != nil {
-		c.cancel()
+	s.mu.Lock()
+	cancel := c.cancel
+	done := c.done
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	if c.done != nil {
-		<-c.done
+	if done != nil {
+		<-done
 	}
 }
 
 // run drives one accepted prompt to completion and always closes it with a
 // single DoneEvent. A cancelled run reports aborted instead of an error: the
 // user asked for the stop, so it is not a failure.
-func (s *Service) run(ctx context.Context, cancel context.CancelFunc, sessionID, title string, cfg Config, c *conversation) {
+func (s *Service) run(ctx context.Context, cancel context.CancelFunc, done chan struct{}, sessionID, title string, cfg Config, c *conversation) {
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		done := c.done
-		s.mu.Unlock()
-		if done != nil {
-			close(done)
+		if cur := s.convs[sessionID]; cur == c {
+			c.running = false
+			c.cancel = nil
 		}
+		if det := s.detached[sessionID]; len(det) > 0 {
+			for i, d := range det {
+				if d == c {
+					det = append(det[:i], det[i+1:]...)
+					break
+				}
+			}
+			if len(det) == 0 {
+				delete(s.detached, sessionID)
+			} else {
+				s.detached[sessionID] = det
+			}
+		}
+		s.mu.Unlock()
+		close(done)
 	}()
 	err := s.loop(ctx, sessionID, title, cfg, c)
 	s.reconcile(c)
