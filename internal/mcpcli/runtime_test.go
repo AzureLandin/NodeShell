@@ -2,9 +2,11 @@ package mcpcli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"nodeshell/internal/permission"
 	"nodeshell/internal/sessions"
 	"nodeshell/internal/sftpservice"
+	"nodeshell/internal/sshclient"
 )
 
 // TestConnectHostSuccessAndTitle: a successful connect returns the session id
@@ -988,5 +991,277 @@ func TestAuthorizeProtectsSessionFromIdleReap(t *testing.T) {
 	close(gate.release)
 	if err := <-errCh; err != nil {
 		t.Fatalf("Call after authorize: %v", err)
+	}
+}
+
+type headlessSpyManager struct {
+	*fakeManager
+	headlessCalls int
+	connectCalls  int
+}
+
+func (m *headlessSpyManager) Connect(ctx context.Context, hostID string, opts sessions.ConnectOptions) (sessions.ConnectResult, error) {
+	m.connectCalls++
+	return m.fakeManager.Connect(ctx, hostID, opts)
+}
+
+func (m *headlessSpyManager) ConnectHeadless(ctx context.Context, hostID string, opts sessions.ConnectOptions) (sessions.ConnectResult, error) {
+	m.headlessCalls++
+	return m.fakeManager.Connect(ctx, hostID, opts)
+}
+
+func TestConnectHostUsesHeadlessManagerWhenSupported(t *testing.T) {
+	m := &headlessSpyManager{fakeManager: newFakeManager()}
+	rt := newTestRuntime(2, time.Minute, m, &fakeSFTP{}, nil)
+
+	res, err := rt.ConnectHost(context.Background(), "h1", sessions.ConnectOptions{})
+	if err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	if res.SessionID == "" {
+		t.Fatal("expected non-empty session id")
+	}
+	if m.headlessCalls != 1 || m.connectCalls != 0 {
+		t.Fatalf("headlessCalls=%d connectCalls=%d, want 1 and 0", m.headlessCalls, m.connectCalls)
+	}
+}
+
+type cwdCountingSFTP struct {
+	*fakeSFTP
+	cwdCalls int
+}
+
+func (s *cwdCountingSFTP) Cwd(sessionID string) (string, error) {
+	s.cwdCalls++
+	return s.fakeSFTP.Cwd(sessionID)
+}
+
+func TestSftpListWithPathReusesChdirCwd(t *testing.T) {
+	m := newFakeManager()
+	sf := &cwdCountingSFTP{fakeSFTP: &fakeSFTP{cwd: "/home/user/docs"}}
+	rt := newTestRuntime(2, time.Minute, m, sf, nil)
+	sid := connectOK(t, rt, "h1")
+
+	res, err := rt.SftpList(context.Background(), sid, "docs")
+	if err != nil {
+		t.Fatalf("SftpList: %v", err)
+	}
+	if res.Cwd != "/home/user/docs" {
+		t.Fatalf("Cwd = %q, want /home/user/docs", res.Cwd)
+	}
+	if sf.cwdCalls != 0 {
+		t.Fatalf("Cwd called %d times after Chdir, want 0 (should reuse Chdir result)", sf.cwdCalls)
+	}
+}
+
+type detailedSpyManager struct {
+	*fakeManager
+	lastCmd  string
+	lastOpts sshclient.ExecOptions
+	res      sshclient.ExecResult
+	err      error
+}
+
+func (m *detailedSpyManager) ExecDetailed(sessionID string, ctx context.Context, command string, opts sshclient.ExecOptions) (sshclient.ExecResult, error) {
+	m.lastCmd = command
+	m.lastOpts = opts
+	if m.err != nil {
+		return sshclient.ExecResult{}, m.err
+	}
+	return m.res, nil
+}
+
+func TestRunCommandDetailedFormattingAndDirectory(t *testing.T) {
+	m := &detailedSpyManager{fakeManager: newFakeManager()}
+	rt := newTestRuntime(4, time.Minute, m, &fakeSFTP{}, nil)
+	sid := connectOK(t, rt, "h1")
+
+	// Directory wrapping with POSIX single-quote escaping + custom maxOutputBytes.
+	m.res = sshclient.ExecResult{Stdout: "ok\n", ExitCode: 0, HasExitCode: true}
+	out, err := rt.Call(context.Background(), "run_command", map[string]any{
+		"sessionId":      sid,
+		"command":        "pwd",
+		"directory":      "/tmp/my dir's/sub",
+		"maxOutputBytes": float64(4096),
+	})
+	if err != nil {
+		t.Fatalf("run_command: %v", err)
+	}
+	if out != "ok\n" {
+		t.Fatalf("out = %q, want %q", out, "ok\n")
+	}
+	wantCmd := `cd -- '/tmp/my dir'\''s/sub' && pwd`
+	if m.lastCmd != wantCmd {
+		t.Fatalf("wrapped command = %q, want %q", m.lastCmd, wantCmd)
+	}
+	if m.lastOpts.MaxOutputBytes != 4096 {
+		t.Fatalf("MaxOutputBytes = %d, want 4096", m.lastOpts.MaxOutputBytes)
+	}
+
+	// Default maxOutputBytes is 10 MiB.
+	if _, err := rt.Call(context.Background(), "run_command", map[string]any{
+		"sessionId": sid, "command": "true",
+	}); err != nil {
+		t.Fatalf("run_command default: %v", err)
+	}
+	if m.lastOpts.MaxOutputBytes != sshclient.DefaultDetailedMaxExecBytes {
+		t.Fatalf("default MaxOutputBytes = %d, want %d", m.lastOpts.MaxOutputBytes, sshclient.DefaultDetailedMaxExecBytes)
+	}
+
+	// Non-zero exit code with stdout and stderr returns output + [exit code] N.
+	m.res = sshclient.ExecResult{Stdout: "diff-out", Stderr: "warn", ExitCode: 2, HasExitCode: true}
+	out, err = rt.Call(context.Background(), "run_command", map[string]any{
+		"sessionId": sid, "command": "diff a b",
+	})
+	if err != nil {
+		t.Fatalf("non-zero exit should not return error: %v", err)
+	}
+	wantOut := "diff-out\n[stderr]\nwarn\n[exit code] 2"
+	if out != wantOut {
+		t.Fatalf("non-zero output = %q, want %q", out, wantOut)
+	}
+
+	// Non-zero exit code with empty stdout and stderr returns "[exit code] N".
+	m.res = sshclient.ExecResult{ExitCode: 1, HasExitCode: true}
+	out, err = rt.Call(context.Background(), "run_command", map[string]any{
+		"sessionId": sid, "command": "grep nope file",
+	})
+	if err != nil {
+		t.Fatalf("empty non-zero exit should not return error: %v", err)
+	}
+	if out != "[exit code] 1" {
+		t.Fatalf("empty non-zero output = %q, want %q", out, "[exit code] 1")
+	}
+
+	// Truncated returns coded Unknown error with captured prefix + tag.
+	m.res = sshclient.ExecResult{Stdout: "part", Stderr: "err", Truncated: true}
+	_, err = rt.Call(context.Background(), "run_command", map[string]any{
+		"sessionId": sid, "command": "cat huge", "maxOutputBytes": float64(7),
+	})
+	assertErrorCode(t, err, apperror.Unknown)
+	wantErr := "part\n[stderr]\nerr\n[truncated] Output exceeded maxOutputBytes=7; the command was aborted."
+	if err.Error() != wantErr {
+		t.Fatalf("truncated err = %q, want %q", err.Error(), wantErr)
+	}
+}
+
+type phase2SpySFTP struct {
+	*fakeSFTP
+	rangeCalls []struct {
+		path           string
+		offset, length int64
+	}
+	rangeRes    sftpservice.ReadRangeResult
+	rangeErr    error
+	writeOpts   []sftpservice.WriteTextOptions
+	uploadCalls []struct{ local, target string }
+	uploadRes   sftpservice.TreeTransferResult
+	dlCalls     []struct{ remote, local string }
+	dlRes       sftpservice.TreeTransferResult
+}
+
+func (s *phase2SpySFTP) ReadTextRange(sessionID, remotePath string, offset, length int64) (sftpservice.ReadRangeResult, error) {
+	s.rangeCalls = append(s.rangeCalls, struct {
+		path           string
+		offset, length int64
+	}{remotePath, offset, length})
+	return s.rangeRes, s.rangeErr
+}
+
+func (s *phase2SpySFTP) WriteTextWithOptions(sessionID, remotePath, content string, maxBytes int64, opts sftpservice.WriteTextOptions) (string, error) {
+	s.writeOpts = append(s.writeOpts, opts)
+	return s.WriteText(sessionID, remotePath, content, maxBytes)
+}
+
+func (s *phase2SpySFTP) UploadPathTree(_ context.Context, sessionID, localPath, remoteTarget string) (sftpservice.TreeTransferResult, error) {
+	s.uploadCalls = append(s.uploadCalls, struct{ local, target string }{localPath, remoteTarget})
+	return s.uploadRes, nil
+}
+
+func (s *phase2SpySFTP) DownloadPathTree(_ context.Context, sessionID, remotePath, localPath string) (sftpservice.TreeTransferResult, error) {
+	s.dlCalls = append(s.dlCalls, struct{ remote, local string }{remotePath, localPath})
+	return s.dlRes, nil
+}
+
+func TestPhase2SFTPDispatchAndJSON(t *testing.T) {
+	next := int64(65536)
+	sf := &phase2SpySFTP{
+		fakeSFTP: &fakeSFTP{cwd: "/home/user", readResolved: "/home/user/a.txt", readContent: "legacy", writeResolved: "/home/user/w.txt"},
+		rangeRes: sftpservice.ReadRangeResult{
+			Path:       "/home/user/big.log",
+			Content:    "chunk",
+			Offset:     0,
+			End:        5,
+			TotalSize:  100,
+			NextOffset: &next,
+			EOF:        false,
+		},
+		uploadRes: sftpservice.TreeTransferResult{FilesTransferred: 3, Skipped: 1, IsDirectory: true, TargetPath: "/remote/dir"},
+		dlRes:     sftpservice.TreeTransferResult{FilesTransferred: 2, Skipped: 0, IsDirectory: true, TargetPath: "/local/dir"},
+	}
+	rt := newTestRuntime(4, time.Minute, newFakeManager(), sf, nil)
+	sid := connectOK(t, rt, "h1")
+
+	// Unpaged sftp_read uses legacy ReadText and omits range fields.
+	got, err := rt.Call(context.Background(), "sftp_read", map[string]any{"sessionId": sid, "path": "a.txt"})
+	if err != nil {
+		t.Fatalf("legacy sftp_read: %v", err)
+	}
+	raw, _ := json.Marshal(got)
+	if strings.Contains(string(raw), "offset") || strings.Contains(string(raw), "eof") {
+		t.Fatalf("legacy sftp_read JSON should omit range fields: %s", raw)
+	}
+
+	// Paged sftp_read with only offset defaults length to 65536.
+	got, err = rt.Call(context.Background(), "sftp_read", map[string]any{"sessionId": sid, "path": "big.log", "offset": float64(10)})
+	if err != nil {
+		t.Fatalf("paged sftp_read: %v", err)
+	}
+	if len(sf.rangeCalls) != 1 || sf.rangeCalls[0].offset != 10 || sf.rangeCalls[0].length != DefaultReadRangeBytes {
+		t.Fatalf("rangeCalls = %+v", sf.rangeCalls)
+	}
+	rd := got.(SftpReadResult)
+	if rd.EOF == nil || *rd.EOF || rd.NextOffset == nil || *rd.NextOffset != 65536 {
+		t.Fatalf("paged SftpReadResult = %+v", rd)
+	}
+
+	// sftp_write with append + mode dispatches to WriteTextWithOptions.
+	if _, err := rt.Call(context.Background(), "sftp_write", map[string]any{
+		"sessionId": sid, "path": "w.txt", "content": "line\n", "append": true, "mode": float64(0o640),
+	}); err != nil {
+		t.Fatalf("sftp_write with options: %v", err)
+	}
+	if len(sf.writeOpts) != 1 || !sf.writeOpts[0].Append || sf.writeOpts[0].Mode == nil || *sf.writeOpts[0].Mode != 0o640 {
+		t.Fatalf("writeOpts = %+v", sf.writeOpts)
+	}
+
+	// sftp_upload with remotePath takes precedence over remoteName.
+	upRes, err := rt.Call(context.Background(), "sftp_upload", map[string]any{
+		"sessionId": sid, "localPath": "/tmp/src", "remoteName": "ignored", "remotePath": "/custom/target",
+	})
+	if err != nil {
+		t.Fatalf("sftp_upload remotePath: %v", err)
+	}
+	if len(sf.uploadCalls) != 1 || sf.uploadCalls[0].target != "/custom/target" {
+		t.Fatalf("uploadCalls = %+v", sf.uploadCalls)
+	}
+	up := upRes.(SftpUploadResult)
+	if up.RemotePath != "/remote/dir" || up.FilesTransferred == nil || *up.FilesTransferred != 3 || up.Skipped == nil || *up.Skipped != 1 {
+		t.Fatalf("SftpUploadResult = %+v", up)
+	}
+
+	// sftp_download uses DownloadPathTree when TreeSFTP is implemented.
+	dlRes, err := rt.Call(context.Background(), "sftp_download", map[string]any{
+		"sessionId": sid, "remotePath": "/remote/dir", "localPath": "/local/dir",
+	})
+	if err != nil {
+		t.Fatalf("sftp_download tree: %v", err)
+	}
+	if len(sf.dlCalls) != 1 {
+		t.Fatalf("dlCalls = %+v", sf.dlCalls)
+	}
+	dl := dlRes.(SftpDownloadResult)
+	if dl.FilesTransferred == nil || *dl.FilesTransferred != 2 || dl.IsDirectory == nil || !*dl.IsDirectory {
+		t.Fatalf("SftpDownloadResult = %+v", dl)
 	}
 }

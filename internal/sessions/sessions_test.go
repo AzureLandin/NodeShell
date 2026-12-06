@@ -1235,3 +1235,139 @@ func TestConnectAfterDisposeAllSkipsDialer(t *testing.T) {
 		t.Fatal("Connector must not be called after DisposeAll")
 	}
 }
+
+func TestManagerConnectHeadlessExecAndSFTP(t *testing.T) {
+	srvExec := sshtest.New(t)
+	srvExec.SetPasswordOK(func(user, pass string) bool { return true })
+	srvExec.SetOnExec(sshtest.ExitExec("stdout-ok", "stderr-ok", 3))
+
+	srvSftp := sshtest.New(t)
+	srvSftp.SetPasswordOK(func(user, pass string) bool { return true })
+	srvSftp.EnableSFTP(t.TempDir(), false)
+
+	sink := &recordSink{}
+	m, h, k := newTestManager(t, t.TempDir(), sink)
+	execHostID := addHost(t, h, "exec-host", srvExec.Addr, "user")
+	sftpHostID := addHost(t, h, "sftp-host", srvSftp.Addr, "user")
+	eh, ep := splitHostPort(t, srvExec.Addr)
+	if err := k.Remember(eh, ep, srvExec.HostKeyFingerprint()); err != nil {
+		t.Fatalf("Remember exec: %v", err)
+	}
+	sh, sp := splitHostPort(t, srvSftp.Addr)
+	if err := k.Remember(sh, sp, srvSftp.HostKeyFingerprint()); err != nil {
+		t.Fatalf("Remember sftp: %v", err)
+	}
+
+	resExec, err := m.ConnectHeadless(context.Background(), execHostID, ConnectOptions{Password: "secret"})
+	if err != nil {
+		t.Fatalf("ConnectHeadless exec: %v", err)
+	}
+	if opened := srvExec.TotalSessionsOpened(); opened != 0 {
+		t.Fatalf("exec server sessions opened = %d, want 0", opened)
+	}
+	execRes, err := m.ExecDetailed(resExec.SessionID, context.Background(), "check", sshclient.ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("ExecDetailed: %v", err)
+	}
+	if execRes.Stdout != "stdout-ok" || execRes.Stderr != "stderr-ok" || !execRes.HasExitCode || execRes.ExitCode != 3 {
+		t.Fatalf("ExecDetailed = %+v", execRes)
+	}
+
+	resSftp, err := m.ConnectHeadless(context.Background(), sftpHostID, ConnectOptions{Password: "secret"})
+	if err != nil {
+		t.Fatalf("ConnectHeadless sftp: %v", err)
+	}
+	if opened := srvSftp.TotalSessionsOpened(); opened != 0 {
+		t.Fatalf("sftp server sessions opened = %d, want 0", opened)
+	}
+	sftpCli, err := m.NewSFTPClient(resSftp.SessionID)
+	if err != nil {
+		t.Fatalf("NewSFTPClient: %v", err)
+	}
+	if _, err := sftpCli.RealPath("."); err != nil {
+		t.Fatalf("RealPath: %v", err)
+	}
+	_ = sftpCli.Close()
+
+	if err := m.Disconnect(resExec.SessionID); err != nil {
+		t.Fatalf("Disconnect exec: %v", err)
+	}
+	if err := m.Disconnect(resSftp.SessionID); err != nil {
+		t.Fatalf("Disconnect sftp: %v", err)
+	}
+	waitFor(t, 3*time.Second, "two closed events", func() bool {
+		return sink.count(EventSessionClosed) == 2
+	})
+	if got := sink.count(EventSessionData); got != 0 {
+		t.Fatalf("headless sessions emitted %d data events, want 0", got)
+	}
+}
+
+func TestManagerConnectHeadlessDisposeAllQuiet(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	sink := &recordSink{}
+	m, h, k := newTestManager(t, t.TempDir(), sink)
+	hostID := addHost(t, h, "lab", srv.Addr, "user")
+	host, port := splitHostPort(t, srv.Addr)
+	if err := k.Remember(host, port, srv.HostKeyFingerprint()); err != nil {
+		t.Fatalf("Remember: %v", err)
+	}
+
+	res, err := m.ConnectHeadless(context.Background(), hostID, ConnectOptions{Password: "secret"})
+	if err != nil {
+		t.Fatalf("ConnectHeadless: %v", err)
+	}
+	m.DisposeAll()
+	if _, err := m.ExecDetailed(res.SessionID, context.Background(), "cmd", sshclient.ExecOptions{Timeout: time.Second}); err == nil {
+		t.Fatal("ExecDetailed after DisposeAll must fail")
+	} else {
+		assertErrorCode(t, err, apperror.SessionNotFound)
+	}
+	if got := sink.total(); got != 0 {
+		t.Fatalf("DisposeAll emitted %d events, want 0", got)
+	}
+}
+
+type execOnlyConn struct {
+	*fpConn
+	out string
+	err error
+}
+
+func (c *execOnlyConn) Exec(context.Context, string, time.Duration) (string, error) {
+	return c.out, c.err
+}
+
+func TestManagerExecDetailedFallbackAndErrors(t *testing.T) {
+	sink := &recordSink{}
+	h := hosts.New(t.TempDir())
+	hostID := addHost(t, h, "lab", "127.0.0.1:22", "user")
+
+	// Unknown session -> SESSION_NOT_FOUND
+	m := New(Deps{Hosts: h, Sink: sink})
+	_, err := m.ExecDetailed("missing", context.Background(), "cmd", sshclient.ExecOptions{Timeout: time.Second})
+	assertErrorCode(t, err, apperror.SessionNotFound)
+
+	// ExecProvider-only fallback
+	conn := &execOnlyConn{fpConn: &fpConn{closed: make(chan struct{})}, out: "fallback-out"}
+	m = New(Deps{
+		Hosts: h,
+		Sink:  sink,
+		Connector: ConnectorFunc(func(ctx context.Context, opts sshclient.Options) (Conn, error) {
+			return conn, nil
+		}),
+	})
+	res, err := m.ConnectHeadless(context.Background(), hostID, ConnectOptions{})
+	if err != nil {
+		t.Fatalf("ConnectHeadless: %v", err)
+	}
+	got, err := m.ExecDetailed(res.SessionID, context.Background(), "cmd", sshclient.ExecOptions{Timeout: time.Second})
+	if err != nil {
+		t.Fatalf("ExecDetailed fallback: %v", err)
+	}
+	if got.Stdout != "fallback-out" || !got.HasExitCode || got.ExitCode != 0 {
+		t.Fatalf("fallback ExecDetailed = %+v", got)
+	}
+	m.DisposeAll()
+}

@@ -22,12 +22,16 @@ var schemaLiterals = map[string]string{
 	"list_sessions":      `{"type":"object"}`,
 	"connect_host":       `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"hostId":{"type":"string","description":"Host id from list_hosts"},"password":{"description":"Override password if not saved","type":"string"},"acceptHostKey":{"description":"Accept and store a new or changed host key. Default false — set true only after verifying the fingerprint.","type":"boolean"}},"required":["hostId"]}`,
 	"disconnect_session": `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"}},"required":["sessionId"]}`,
-	"run_command":        `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Shell command to execute"},"timeoutMs":{"type":"integer","exclusiveMinimum":0,"maximum":300000}},"required":["sessionId","command"]}`,
+	"run_command":        `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Shell command to execute"},"directory":{"type":"string","description":"Working directory for command execution"},"timeoutMs":{"type":"integer","exclusiveMinimum":0,"maximum":300000},"maxOutputBytes":{"type":"integer","exclusiveMinimum":0,"maximum":104857600,"description":"Maximum combined stdout/stderr bytes to capture (default 10485760)"}},"required":["sessionId","command"]}`,
 	"sftp_list":          `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"description":"Remote directory path (absolute or relative)","type":"string"}},"required":["sessionId"]}`,
-	"sftp_read":          `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"}},"required":["sessionId","path"]}`,
-	"sftp_write":         `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["sessionId","path","content"]}`,
-	"sftp_upload":        `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"localPath":{"type":"string","description":"Absolute local path under the user home directory"},"remoteName":{"type":"string"}},"required":["sessionId","localPath"]}`,
+	"sftp_read":          `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0,"description":"Byte offset to start reading from"},"length":{"type":"integer","exclusiveMinimum":0,"maximum":524288,"description":"Maximum bytes to read (default 65536, max 524288)"}},"required":["sessionId","path"]}`,
+	"sftp_write":         `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean","description":"Append to the file instead of overwriting"},"mode":{"type":"integer","minimum":0,"maximum":4095,"description":"POSIX file permission bits for newly created files (0-4095)"}},"required":["sessionId","path","content"]}`,
+	"sftp_upload":        `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"localPath":{"type":"string","description":"Absolute local path under the user home directory"},"remoteName":{"type":"string"},"remotePath":{"type":"string","description":"Target remote path (absolute or relative to cwd); takes precedence over remoteName"}},"required":["sessionId","localPath"]}`,
 	"sftp_download":      `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"remotePath":{"type":"string"},"localPath":{"type":"string","description":"Absolute local path under the user home directory"}},"required":["sessionId","remotePath","localPath"]}`,
+	"job_start":          `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Command to run in the background"},"directory":{"type":"string","description":"Working directory for the command"}},"required":["sessionId","command"]}`,
+	"job_status":         `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"jobId":{"type":"string","description":"Job id returned by job_start"},"offset":{"type":"integer","minimum":0,"description":"Byte offset to read output from (omit for tail mode)"},"tailBytes":{"type":"integer","exclusiveMinimum":0,"description":"Without offset: trailing bytes of output to show (default 8192)"},"maxBytes":{"type":"integer","exclusiveMinimum":0,"maximum":524288,"description":"Maximum output bytes to return in one call (default 65536, max 524288)"}},"required":["sessionId","jobId"]}`,
+	"job_kill":           `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"jobId":{"type":"string","description":"Job id returned by job_start"}},"required":["sessionId","jobId"]}`,
+	"job_list":           `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum jobs to list (default 20)"}},"required":["sessionId"]}`,
 }
 
 func schema(t *testing.T, name string) map[string]any {
@@ -51,8 +55,12 @@ func TestToolsDefinitions(t *testing.T) {
 		{"sftp_list", "List a remote directory. If path is given, chdir there first for this session."},
 		{"sftp_read", "Read a remote text file (max 512KB)."},
 		{"sftp_write", "Write UTF-8 text to a remote file (creates/overwrites)."},
-		{"sftp_upload", "Upload a local file under the user home directory to the remote session current directory."},
-		{"sftp_download", "Download a remote file to a local path under the user home directory."},
+		{"sftp_upload", "Upload a local file or directory (max 2000 files, symlinks skipped) under the user home directory to the remote host."},
+		{"sftp_download", "Download a remote file or directory (max 2000 files, symlinks skipped) to a local path under the user home directory."},
+		{"job_start", "Start a long-running command in the background on the remote host and return a job id immediately. Use job_status to read its output and exit code, job_kill to stop it."},
+		{"job_status", "Show state (running/exited/killed/lost), exit code, elapsed time and output of a background job."},
+		{"job_kill", "Stop a running background job (SIGTERM, then SIGKILL after 5s), including its child processes."},
+		{"job_list", "List recent background jobs on the remote host with their state. Finished jobs are pruned after 7 days."},
 	}
 	got := Tools()
 	if len(got) != len(want) {
@@ -662,5 +670,55 @@ func TestCallLocalModeAsksNativeGate(t *testing.T) {
 	}
 	if len(seen) != 1 || seen[0].Tool != "run_command" || seen[0].Source != permission.SourceMCP {
 		t.Fatalf("local mode asks = %+v, want one run_command MCP prompt", seen)
+	}
+}
+
+func TestCallPhase2ArgValidation(t *testing.T) {
+	m := newFakeManager()
+	m.execOut = "ok"
+	sf := &fakeSFTP{cwd: "/home", readResolved: "/home/a.txt", writeResolved: "/home/a.txt"}
+	rt := newTestRuntime(4, time.Minute, m, sf, nil)
+	sid := connectOK(t, rt, "h1")
+
+	badCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"run directory null", "run_command", map[string]any{"sessionId": sid, "command": "ls", "directory": nil}},
+		{"run directory int", "run_command", map[string]any{"sessionId": sid, "command": "ls", "directory": 123}},
+		{"run maxOutputBytes zero", "run_command", map[string]any{"sessionId": sid, "command": "ls", "maxOutputBytes": float64(0)}},
+		{"run maxOutputBytes over", "run_command", map[string]any{"sessionId": sid, "command": "ls", "maxOutputBytes": float64(104857601)}},
+		{"run maxOutputBytes null", "run_command", map[string]any{"sessionId": sid, "command": "ls", "maxOutputBytes": nil}},
+		{"run maxOutputBytes string", "run_command", map[string]any{"sessionId": sid, "command": "ls", "maxOutputBytes": "1024"}},
+		{"read offset negative", "sftp_read", map[string]any{"sessionId": sid, "path": "a.txt", "offset": float64(-1)}},
+		{"read offset null", "sftp_read", map[string]any{"sessionId": sid, "path": "a.txt", "offset": nil}},
+		{"read length zero", "sftp_read", map[string]any{"sessionId": sid, "path": "a.txt", "length": float64(0)}},
+		{"read length over", "sftp_read", map[string]any{"sessionId": sid, "path": "a.txt", "length": float64(524289)}},
+		{"read length fraction", "sftp_read", map[string]any{"sessionId": sid, "path": "a.txt", "length": float64(1.5)}},
+		{"write append null", "sftp_write", map[string]any{"sessionId": sid, "path": "a.txt", "content": "x", "append": nil}},
+		{"write append string", "sftp_write", map[string]any{"sessionId": sid, "path": "a.txt", "content": "x", "append": "true"}},
+		{"write mode negative", "sftp_write", map[string]any{"sessionId": sid, "path": "a.txt", "content": "x", "mode": float64(-1)}},
+		{"write mode over", "sftp_write", map[string]any{"sessionId": sid, "path": "a.txt", "content": "x", "mode": float64(4096)}},
+		{"write mode null", "sftp_write", map[string]any{"sessionId": sid, "path": "a.txt", "content": "x", "mode": nil}},
+		{"upload remotePath null", "sftp_upload", map[string]any{"sessionId": sid, "localPath": "/home/me/a.txt", "remotePath": nil}},
+		{"upload remotePath int", "sftp_upload", map[string]any{"sessionId": sid, "localPath": "/home/me/a.txt", "remotePath": 5}},
+	}
+	for _, tc := range badCases {
+		if _, err := rt.Call(context.Background(), tc.tool, tc.args); err == nil {
+			t.Fatalf("%s: expected validation error", tc.name)
+		} else {
+			assertErrorCode(t, err, apperror.Unknown)
+		}
+	}
+
+	// Valid boundary inputs for run_command options.
+	for _, args := range []map[string]any{
+		{"sessionId": sid, "command": "ls", "directory": "/tmp/a", "maxOutputBytes": float64(1)},
+		{"sessionId": sid, "command": "ls", "maxOutputBytes": float64(104857600)},
+	} {
+		if _, err := rt.Call(context.Background(), "run_command", args); err != nil {
+			t.Fatalf("run_command valid args %v failed: %v", args, err)
+		}
 	}
 }

@@ -57,17 +57,22 @@ NodeShell 是一款跨平台桌面 SSH 客户端，面向需要同时管理多�
 - **原生 MCP 服务**
   - 使用同一个 NodeShell 可执行文件通过 `--mcp` 启动 MCP stdio 服务
   - 支持注册到 Cursor、Claude Code、Codex 和 OpenCode
-  - 内置 10 个 MCP 工具：
+  - 支持并发工具调用分发与紧凑 JSON 响应序列化，多主机并行执行命令与查询互不阻塞
+  - 内置 14 个 MCP 工具：
     - `list_hosts`
     - `list_sessions`
     - `connect_host`
     - `disconnect_session`
-    - `run_command`
+    - `run_command`（支持指定工作目录与最高 100MB 输出捕获上限）
     - `sftp_list`
-    - `sftp_read`
-    - `sftp_write`
-    - `sftp_upload`
-    - `sftp_download`
+    - `sftp_read`（支持按偏移与长度分页读取）
+    - `sftp_write`（支持追加写入与文件权限位设置）
+    - `sftp_upload`（支持文件与目录树递归上传）
+    - `sftp_download`（支持文件与目录树递归下载）
+    - `job_start`（启动远端后台任务并立即返回任务 ID）
+    - `job_status`（查询后台任务状态、退出码与输出日志）
+    - `job_kill`（终止运行中的后台任务及子进程）
+    - `job_list`（列出近期后台任务）
   - 默认可由外部 MCP 客户端负责用户确认；NodeShell 仍会校验路径、主机密钥、会话和参数边界
 
 - **本地化与主题**

@@ -48,7 +48,7 @@ func (s *recordSink) all() []ProgressEvent {
 // newTestService connects a real SSH session to an SFTP-enabled test server
 // rooted at root and wires a Service over it. home is the local-path
 // boundary; sink records progress events.
-func newTestService(t *testing.T, root, home string, readOnly bool) (*Service, *recordSink) {
+func newTestService(t testing.TB, root, home string, readOnly bool) (*Service, *recordSink) {
 	t.Helper()
 	return newTestServiceWrapped(t, root, home, readOnly, nil)
 }
@@ -56,7 +56,7 @@ func newTestService(t *testing.T, root, home string, readOnly bool) (*Service, *
 // newTestServiceWrapped is newTestService with a client-wrap seam: wrap, when
 // non-nil, is applied to every freshly opened SFTP client (used to simulate
 // a spec-compliant server, a missing extension, or a truncated download).
-func newTestServiceWrapped(t *testing.T, root, home string, readOnly bool, wrap func(sshclient.SFTPClient) sshclient.SFTPClient) (*Service, *recordSink) {
+func newTestServiceWrapped(t testing.TB, root, home string, readOnly bool, wrap func(sshclient.SFTPClient) sshclient.SFTPClient) (*Service, *recordSink) {
 	t.Helper()
 	srv := sshtest.New(t)
 	srv.SetPasswordOK(func(user, pass string) bool { return user == "user" && pass == "secret" })
@@ -254,7 +254,7 @@ func (w *permProbeClient) snapshot() []string {
 	return append([]string(nil), w.calls...)
 }
 
-func splitAddr(t *testing.T, addr string) (string, int) {
+func splitAddr(t testing.TB, addr string) (string, int) {
 	t.Helper()
 	idx := strings.LastIndex(addr, ":")
 	if idx < 0 {
@@ -2676,4 +2676,403 @@ func TestRemovePathDepthLimit(t *testing.T) {
 	if !errors.As(err, &coded) || coded.ErrorCode() != apperror.Unknown {
 		t.Fatalf("err = %v, want coded UNKNOWN error", err)
 	}
+}
+
+func TestListConcurrentSymlinksAndBrokenLink(t *testing.T) {
+	root := t.TempDir()
+	svc, _ := newTestService(t, root, t.TempDir(), false)
+	const sid = "s1"
+
+	realDir := filepath.Join(root, "target-dir")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir target-dir: %v", err)
+	}
+	realFile := filepath.Join(root, "target-file.txt")
+	writeLocal(t, realFile, "hello")
+
+	// Create > maxListStatConcurrency (8) symlinks: dirs, files, and broken links.
+	for i := 0; i < 4; i++ {
+		makeLocalSymlink(t, realDir, filepath.Join(root, fmt.Sprintf("z-dir-link-%02d", i)))
+		makeLocalSymlink(t, realFile, filepath.Join(root, fmt.Sprintf("a-file-link-%02d", i)))
+		makeLocalSymlink(t, filepath.Join(root, fmt.Sprintf("missing-%02d", i)), filepath.Join(root, fmt.Sprintf("b-broken-link-%02d", i)))
+	}
+
+	entries, err := svc.List(sid, "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	// Expect 1 real dir + 4 dir symlinks = 5 directories first,
+	// then 1 real file + 4 file symlinks + 4 broken symlinks = 9 non-directories.
+	if len(entries) != 14 {
+		t.Fatalf("List count = %d, want 14 (%+v)", len(entries), entries)
+	}
+	for i := 0; i < 5; i++ {
+		if !entries[i].IsDirectory {
+			t.Fatalf("entry[%d] = %+v, want directory sorted first", i, entries[i])
+		}
+	}
+	for i := 5; i < len(entries); i++ {
+		if entries[i].IsDirectory {
+			t.Fatalf("entry[%d] = %+v, want non-directory after directories", i, entries[i])
+		}
+	}
+	// Check deterministic alphabetical order within both groups.
+	for i := 1; i < 5; i++ {
+		if entries[i-1].Name >= entries[i].Name {
+			t.Fatalf("dirs not sorted: %s >= %s", entries[i-1].Name, entries[i].Name)
+		}
+	}
+	for i := 6; i < len(entries); i++ {
+		if entries[i-1].Name >= entries[i].Name {
+			t.Fatalf("files not sorted: %s >= %s", entries[i-1].Name, entries[i].Name)
+		}
+	}
+}
+
+func TestLargeFileUploadDownloadRoundtrip(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	svc, _ := newTestService(t, root, home, false)
+	const sid = "s1"
+
+	// 2 MiB payload spans many 32 KiB SFTP packets to exercise concurrent pipeline.
+	const totalBytes = 2 * 1024 * 1024
+	payload := make([]byte, totalBytes)
+	for i := range payload {
+		payload[i] = byte(i%251 + 1)
+	}
+	src := filepath.Join(home, "large.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatalf("write large src: %v", err)
+	}
+
+	if err := svc.Upload(sid, src); err != nil {
+		t.Fatalf("Upload large: %v", err)
+	}
+	dst := filepath.Join(home, "large-out.bin")
+	if err := svc.Download(sid, "large.bin", dst); err != nil {
+		t.Fatalf("Download large: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read downloaded large: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("large roundtrip mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+}
+
+func TestReadTextRangePagingAndFallbacks(t *testing.T) {
+	root := t.TempDir()
+	svc, _ := newTestService(t, root, t.TempDir(), false)
+	const sid = "s1"
+
+	writeLocal(t, filepath.Join(root, "doc.txt"), "0123456789")
+
+	// Page 1: [0, 4)
+	p1, err := svc.ReadTextRange(sid, "doc.txt", 0, 4)
+	if err != nil {
+		t.Fatalf("ReadTextRange p1: %v", err)
+	}
+	if p1.Content != "0123" || p1.Offset != 0 || p1.End != 4 || p1.TotalSize != 10 || p1.EOF || p1.NextOffset == nil || *p1.NextOffset != 4 {
+		t.Fatalf("p1 = %+v", p1)
+	}
+
+	// Page 2: [4, 10) exact end
+	p2, err := svc.ReadTextRange(sid, "doc.txt", *p1.NextOffset, 6)
+	if err != nil {
+		t.Fatalf("ReadTextRange p2: %v", err)
+	}
+	if p2.Content != "456789" || p2.Offset != 4 || p2.End != 10 || !p2.EOF || p2.NextOffset != nil {
+		t.Fatalf("p2 = %+v", p2)
+	}
+
+	// Offset past EOF clamps to totalSize and returns empty + EOF.
+	p3, err := svc.ReadTextRange(sid, "doc.txt", 99, 10)
+	if err != nil {
+		t.Fatalf("ReadTextRange p3: %v", err)
+	}
+	if p3.Content != "" || p3.Offset != 10 || p3.End != 10 || !p3.EOF || p3.NextOffset != nil {
+		t.Fatalf("p3 = %+v", p3)
+	}
+
+	// Invalid offset/length and directory target.
+	if _, err := svc.ReadTextRange(sid, "doc.txt", -1, 4); err == nil {
+		t.Fatal("negative offset must fail")
+	}
+	if _, err := svc.ReadTextRange(sid, "doc.txt", 0, 0); err == nil {
+		t.Fatal("zero length must fail")
+	}
+	if err := svc.Mkdir(sid, "sub"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := svc.ReadTextRange(sid, "sub", 0, 10); err == nil {
+		t.Fatal("directory target must fail")
+	}
+
+	// Fallback reader without Seek or ReaderAt (uses io.CopyN discard).
+	svcFallback, _ := newTestServiceWrapped(t, root, t.TempDir(), false, func(c sshclient.SFTPClient) sshclient.SFTPClient {
+		return &truncatedOpenClient{
+			SFTPClient: c,
+			openReader: func() io.ReadCloser {
+				return io.NopCloser(strings.NewReader("0123456789"))
+			},
+		}
+	})
+	pf, err := svcFallback.ReadTextRange(sid, "doc.txt", 3, 4)
+	if err != nil {
+		t.Fatalf("ReadTextRange fallback: %v", err)
+	}
+	if pf.Content != "3456" || pf.Offset != 3 || pf.End != 7 || pf.EOF {
+		t.Fatalf("fallback result = %+v", pf)
+	}
+}
+
+func TestReadTextRangeUTF8PageCutAndBinaryRejection(t *testing.T) {
+	root := t.TempDir()
+	svc, _ := newTestService(t, root, t.TempDir(), false)
+	const sid = "s1"
+
+	// Valid multi-byte UTF-8 text (each Chinese rune is 3 bytes).
+	utf8Text := strings.Repeat("你好世界", 20)
+	writeLocal(t, filepath.Join(root, "utf8.txt"), utf8Text)
+	// Slice starting and ending mid-rune: offset=1, length=20.
+	res, err := svc.ReadTextRange(sid, "utf8.txt", 1, 20)
+	if err != nil {
+		t.Fatalf("ReadTextRange mid-rune UTF-8 cut must not be rejected as binary: %v", err)
+	}
+	if len(res.Content) != 20 || res.EOF {
+		t.Fatalf("res = %+v", res)
+	}
+
+	// NUL byte triggers binary rejection.
+	if err := os.WriteFile(filepath.Join(root, "nul.bin"), []byte("hello\x00world"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.ReadTextRange(sid, "nul.bin", 0, 100)
+	if err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("nul.bin err = %v, want binary rejection", err)
+	}
+
+	// >5% invalid UTF-8 without NUL triggers binary rejection.
+	badBytes := bytes.Repeat([]byte{0xff, 0xfe, 0x80, 0x81}, 10)
+	if err := os.WriteFile(filepath.Join(root, "bad.bin"), badBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.ReadTextRange(sid, "bad.bin", 0, 100)
+	if err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("bad.bin err = %v, want binary rejection", err)
+	}
+}
+
+func TestWriteTextWithOptionsAppendAndMode(t *testing.T) {
+	root := t.TempDir()
+	svc, _ := newTestService(t, root, t.TempDir(), false)
+	const sid = "s1"
+
+	execMode := os.FileMode(0o755)
+	if _, err := svc.WriteTextWithOptions(sid, "script.sh", "#!/bin/sh\n", 1<<20, WriteTextOptions{Mode: &execMode}); err != nil {
+		t.Fatalf("WriteTextWithOptions create with mode: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(filepath.Join(root, "script.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("created mode = %o, want 755", fi.Mode().Perm())
+		}
+	}
+
+	// Append twice: creates if missing, then appends.
+	logMode := os.FileMode(0o640)
+	if _, err := svc.WriteTextWithOptions(sid, "app.log", "line1\n", 1<<20, WriteTextOptions{Append: true, Mode: &logMode}); err != nil {
+		t.Fatalf("WriteTextWithOptions append create: %v", err)
+	}
+	if _, err := svc.WriteTextWithOptions(sid, "app.log", "line2\n", 1<<20, WriteTextOptions{Append: true}); err != nil {
+		t.Fatalf("WriteTextWithOptions append second: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "app.log"))
+	if err != nil || string(got) != "line1\nline2\n" {
+		t.Fatalf("appended content = %q (err=%v)", got, err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(filepath.Join(root, "app.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			t.Fatalf("append-created mode = %o, want 640", fi.Mode().Perm())
+		}
+	}
+
+	// Append to directory rejected; out-of-range mode rejected.
+	if err := svc.Mkdir(sid, "adir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.WriteTextWithOptions(sid, "adir", "x", 1<<20, WriteTextOptions{Append: true}); err == nil {
+		t.Fatal("append to directory must fail")
+	}
+	badMode := os.FileMode(0o10000)
+	if _, err := svc.WriteTextWithOptions(sid, "bad.txt", "x", 1<<20, WriteTextOptions{Mode: &badMode}); err == nil {
+		t.Fatal("mode > 07777 must fail")
+	}
+}
+
+func TestUploadAndDownloadPathTree(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	outside := t.TempDir()
+	svc, _ := newTestService(t, root, home, false)
+	const sid = "s1"
+
+	// Build local directory tree with a nested file, an empty subdir, and a
+	// symlink escaping home (must be skipped, never followed or erroring).
+	srcDir := filepath.Join(home, "bundle")
+	writeLocal(t, filepath.Join(srcDir, "a.txt"), "alpha")
+	writeLocal(t, filepath.Join(srcDir, "sub", "b.txt"), "beta")
+	if err := os.MkdirAll(filepath.Join(srcDir, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret.txt")
+	writeLocal(t, secret, "nope")
+	makeLocalSymlink(t, secret, filepath.Join(srcDir, "escape-link.txt"))
+
+	upRes, err := svc.UploadPathTree(context.Background(), sid, srcDir, "remote-bundle")
+	if err != nil {
+		t.Fatalf("UploadPathTree: %v", err)
+	}
+	if !upRes.IsDirectory || upRes.FilesTransferred != 2 || upRes.Skipped != 1 {
+		t.Fatalf("UploadPathTree result = %+v, want IsDirectory=true FilesTransferred=2 Skipped=1", upRes)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "remote-bundle", "sub", "b.txt")); err != nil || string(got) != "beta" {
+		t.Fatalf("remote sub/b.txt = %q (err=%v)", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "remote-bundle", "escape-link.txt")); !os.IsNotExist(err) {
+		t.Fatalf("symlink must not be uploaded: %v", err)
+	}
+
+	// Add a remote symlink inside remote-bundle and download back to home.
+	makeLocalSymlink(t, filepath.Join(root, "remote-bundle", "a.txt"), filepath.Join(root, "remote-bundle", "remote-link.txt"))
+	dlDir := filepath.Join(home, "dl-bundle")
+	dlRes, err := svc.DownloadPathTree(context.Background(), sid, "remote-bundle", dlDir)
+	if err != nil {
+		t.Fatalf("DownloadPathTree: %v", err)
+	}
+	if !dlRes.IsDirectory || dlRes.FilesTransferred != 2 || dlRes.Skipped != 1 {
+		t.Fatalf("DownloadPathTree result = %+v, want IsDirectory=true FilesTransferred=2 Skipped=1", dlRes)
+	}
+	if got, err := os.ReadFile(filepath.Join(dlDir, "sub", "b.txt")); err != nil || string(got) != "beta" {
+		t.Fatalf("downloaded sub/b.txt = %q (err=%v)", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dlDir, "remote-link.txt")); !os.IsNotExist(err) {
+		t.Fatalf("remote symlink must not be downloaded: %v", err)
+	}
+
+	// Home-escape rejection on upload and download.
+	if _, err := svc.UploadPathTree(context.Background(), sid, outside, "x"); err == nil {
+		t.Fatal("UploadPathTree outside home must fail")
+	}
+	if _, err := svc.DownloadPathTree(context.Background(), sid, "remote-bundle", filepath.Join(outside, "dl")); err == nil {
+		t.Fatal("DownloadPathTree outside home must fail")
+	}
+}
+
+func TestPathTreeMaxFilesLimit(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	svc, _ := newTestService(t, root, home, false)
+	const sid = "s1"
+
+	manyLocal := filepath.Join(home, "many-up")
+	if err := os.MkdirAll(manyLocal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= MaxDirectoryTransferFiles; i++ {
+		if err := os.WriteFile(filepath.Join(manyLocal, fmt.Sprintf("f-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.UploadPathTree(context.Background(), sid, manyLocal, "many-remote"); err == nil {
+		t.Fatal("UploadPathTree > 2000 files must fail")
+	}
+	if _, err := os.Stat(filepath.Join(root, "many-remote")); !os.IsNotExist(err) {
+		t.Fatalf("rejected UploadPathTree created remote dir: %v", err)
+	}
+
+	manyRemote := filepath.Join(root, "many-down")
+	if err := os.MkdirAll(manyRemote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= MaxDirectoryTransferFiles; i++ {
+		if err := os.WriteFile(filepath.Join(manyRemote, fmt.Sprintf("f-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dlTarget := filepath.Join(home, "many-dl")
+	if _, err := svc.DownloadPathTree(context.Background(), sid, "many-down", dlTarget); err == nil {
+		t.Fatal("DownloadPathTree > 2000 files must fail")
+	}
+	if _, err := os.Stat(dlTarget); !os.IsNotExist(err) {
+		t.Fatalf("rejected DownloadPathTree created local dir: %v", err)
+	}
+}
+
+type badNameDirClient struct {
+	*fakeClient
+	entryName string
+}
+
+type namedInfo struct {
+	fakeInfo
+	name string
+}
+
+func (n namedInfo) Name() string { return n.name }
+
+func (c *badNameDirClient) RealPath(p string) (string, error) { return p, nil }
+func (c *badNameDirClient) Stat(string) (os.FileInfo, error)  { return fakeInfo{dir: true}, nil }
+func (c *badNameDirClient) ReadDir(string) ([]os.FileInfo, error) {
+	return []os.FileInfo{namedInfo{fakeInfo: fakeInfo{dir: false}, name: c.entryName}}, nil
+}
+
+func TestDownloadPathTreeRejectsUnsafeEntryNames(t *testing.T) {
+	home := t.TempDir()
+	for _, bad := range []string{"a/b", `a\b`, "a\x00b"} {
+		opener := openerFunc(func(string) (sshclient.SFTPClient, error) {
+			return &badNameDirClient{fakeClient: &fakeClient{id: 1}, entryName: bad}, nil
+		})
+		svc := New(Deps{Opener: opener, Home: home})
+		if _, err := svc.DownloadPathTree(context.Background(), "s1", "/rem", filepath.Join(home, "out")); err == nil {
+			t.Fatalf("DownloadPathTree must reject entry name %q", bad)
+		}
+	}
+}
+
+func BenchmarkUploadDownloadLargeFile(b *testing.B) {
+	root := b.TempDir()
+	home := b.TempDir()
+	svc, _ := newTestService(b, root, home, false)
+	const sid = "s1"
+
+	const fileSize = 4 << 20 // 4 MiB
+	payload := bytes.Repeat([]byte("nodeshell-sftp-pipeline-bench\n"), fileSize/30+1)[:fileSize]
+	src := filepath.Join(home, "payload.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		b.Fatalf("write payload: %v", err)
+	}
+	dst := filepath.Join(home, "downloaded.bin")
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload) * 2))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := svc.UploadAs(sid, src, "remote.bin"); err != nil {
+			b.Fatalf("UploadAs: %v", err)
+		}
+		if err := svc.Download(sid, "remote.bin", dst); err != nil {
+			b.Fatalf("Download: %v", err)
+		}
+	}
+	b.StopTimer()
 }

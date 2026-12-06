@@ -42,5 +42,5 @@ if [ "$proto" != '"protocolVersion":"2024-11-05"' ]; then echo "protocol mismatc
 tools=$(sed -n '2p' "$out" | grep -o '"tools":\[' | head -1)
 if [ -z "$tools" ]; then echo "missing tools array"; exit 1; fi
 tool_count=$(sed -n '2p' "$out" | grep -o '"name"' | wc -l | tr -d ' ')
-if [ "$tool_count" -ne "10" ]; then echo "expected 10 tools, got $tool_count"; exit 1; fi
+if [ "$tool_count" -ne "14" ]; then echo "expected 14 tools, got $tool_count"; exit 1; fi
 echo "MCP smoke OK"

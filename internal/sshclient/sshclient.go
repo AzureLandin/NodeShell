@@ -84,6 +84,10 @@ type Options struct {
 	// KeepAliveMaxMissed is the number of consecutive keepalive timeouts or
 	// errors before closing the session. Zero or negative defaults to 3.
 	KeepAliveMaxMissed int
+	// NoShell skips opening an interactive PTY/shell session. The resulting
+	// Session supports Exec, ExecDetailed, NewSFTPClient, Dial, Wait, and
+	// Close; Write and Resize return an error.
+	NoShell bool
 }
 
 // Session is an established interactive SSH session with a PTY and shell.
@@ -158,6 +162,12 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	})
 	if err != nil {
 		return nil, mapHandshakeError(ctx, err)
+	}
+
+	if opts.NoShell {
+		sess := &Session{client: client, fingerprint: acceptedFingerprint}
+		sess.startKeepAlive(opts.KeepAliveInterval, opts.KeepAliveTimeout, opts.KeepAliveMaxMissed)
+		return sess, nil
 	}
 
 	cols, rows := opts.Cols, opts.Rows
@@ -247,11 +257,17 @@ func openShell(client *ssh.Client, cols, rows int) (*Session, error) {
 
 // Write sends data to the remote stdin.
 func (s *Session) Write(p []byte) (int, error) {
+	if s.stdin == nil {
+		return 0, &Error{Code: apperror.Unknown, Message: "Interactive shell is disabled for this session"}
+	}
 	return s.stdin.Write(p)
 }
 
 // Resize sends an SSH window-change request. cols/rows must be positive.
 func (s *Session) Resize(cols, rows int) error {
+	if s.sshSess == nil {
+		return &Error{Code: apperror.Unknown, Message: "Interactive shell is disabled for this session"}
+	}
 	if cols <= 0 || rows <= 0 {
 		return &Error{Code: apperror.Unknown, Message: "Invalid terminal size"}
 	}
@@ -262,6 +278,9 @@ func (s *Session) Resize(cols, rows int) error {
 // transport failure). It returns the remote exit status on a clean end and a
 // transport error when the connection drops.
 func (s *Session) Wait() error {
+	if s.sshSess == nil {
+		return s.client.Wait()
+	}
 	return s.sshSess.Wait()
 }
 

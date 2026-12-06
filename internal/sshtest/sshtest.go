@@ -100,12 +100,13 @@ type Server struct {
 	// then closed by the client.
 	totalSessionsOpened atomic.Int64
 	activeSessions      atomic.Int64
+	conns               map[*ssh.ServerConn]struct{}
 }
 
 // New starts a server on 127.0.0.1:0 and returns it. Every server has a
 // freshly generated host key, so two servers never share a key (host-key
 // tests control the trust store themselves).
-func New(t *testing.T) *Server {
+func New(t testing.TB) *Server {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -276,6 +277,19 @@ func (s *Server) ActiveSessions() int { return int(s.activeSessions.Load()) }
 // delayed channel-open was eventually answered on the wire.
 func (s *Server) TotalSessionsOpened() int { return int(s.totalSessionsOpened.Load()) }
 
+// CloseConnections closes every currently active SSH server connection.
+func (s *Server) CloseConnections() {
+	s.mu.Lock()
+	conns := make([]*ssh.ServerConn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 // HostKeyFingerprint returns the SHA256 base64 fingerprint of the server's
 // host key (same computation as sshclient.Fingerprint), so tests can
 // pre-seed a known-hosts store.
@@ -353,6 +367,17 @@ func (s *Server) handleConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	s.mu.Lock()
+	if s.conns == nil {
+		s.conns = map[*ssh.ServerConn]struct{}{}
+	}
+	s.conns[sconn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, sconn)
+		s.mu.Unlock()
+	}()
 	go ssh.DiscardRequests(reqs)
 	s.mu.Lock()
 	stall := s.stallSessionOpen

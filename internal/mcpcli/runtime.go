@@ -9,6 +9,8 @@ package mcpcli
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +41,13 @@ const (
 	MaxCommandTimeoutMs = 300000
 	// DefaultCommandTimeoutMs matches the TS default.
 	DefaultCommandTimeoutMs = 60000
+	// MinCommandMaxOutputBytes / MaxCommandMaxOutputBytes / DefaultCommandMaxOutputBytes
+	// bound combined stdout/stderr capture for run_command.
+	MinCommandMaxOutputBytes     = 1
+	MaxCommandMaxOutputBytes     = 104857600
+	DefaultCommandMaxOutputBytes = sshclient.DefaultDetailedMaxExecBytes
+	// DefaultReadRangeBytes is the default page length when sftp_read uses offset/length.
+	DefaultReadRangeBytes = 65536
 )
 
 // HostStore is the narrow host-config dependency (hosts.Store satisfies it).
@@ -55,6 +64,39 @@ type SessionManager interface {
 	Disconnect(sessionID string) error
 	Exec(sessionID string, ctx context.Context, command string, timeout time.Duration) (string, error)
 	NewSFTPClient(sessionID string) (sshclient.SFTPClient, error)
+}
+
+// HeadlessSessionManager is an optional extension of SessionManager for
+// managers that support connecting without an interactive PTY/shell
+// (*sessions.Manager satisfies it).
+type HeadlessSessionManager interface {
+	ConnectHeadless(ctx context.Context, hostID string, opts sessions.ConnectOptions) (sessions.ConnectResult, error)
+}
+
+// DetailedExecManager is an optional extension of SessionManager for managers
+// that capture stdout, stderr, exit code, and truncation state together
+// (*sessions.Manager satisfies it).
+type DetailedExecManager interface {
+	ExecDetailed(sessionID string, ctx context.Context, command string, opts sshclient.ExecOptions) (sshclient.ExecResult, error)
+}
+
+// RangeSFTP is an optional extension of SFTP for paged text reads
+// (*sftpservice.Service satisfies it).
+type RangeSFTP interface {
+	ReadTextRange(sessionID, remotePath string, offset, length int64) (sftpservice.ReadRangeResult, error)
+}
+
+// WriteOptionsSFTP is an optional extension of SFTP for append and mode options
+// (*sftpservice.Service satisfies it).
+type WriteOptionsSFTP interface {
+	WriteTextWithOptions(sessionID, remotePath, content string, maxBytes int64, opts sftpservice.WriteTextOptions) (string, error)
+}
+
+// TreeSFTP is an optional extension of SFTP for remotePath uploads and recursive
+// directory transfers (*sftpservice.Service satisfies it).
+type TreeSFTP interface {
+	UploadPathTree(ctx context.Context, sessionID, localPath, remoteTarget string) (sftpservice.TreeTransferResult, error)
+	DownloadPathTree(ctx context.Context, sessionID, remotePath, localPath string) (sftpservice.TreeTransferResult, error)
 }
 
 // SFTP is the narrow file-operation dependency (*sftpservice.Service
@@ -395,7 +437,12 @@ func (r *Runtime) ConnectHost(ctx context.Context, hostID string, opts sessions.
 	if !ok {
 		return ConnectResult{}, &Error{Code: apperror.HostNotFound, Message: fmt.Sprintf("Host not found: %s", hostID)}
 	}
-	res, err := r.manager.Connect(ctx, hostID, opts)
+	var res sessions.ConnectResult
+	if hm, ok := r.manager.(HeadlessSessionManager); ok {
+		res, err = hm.ConnectHeadless(ctx, hostID, opts)
+	} else {
+		res, err = r.manager.Connect(ctx, hostID, opts)
+	}
 	if err != nil {
 		return ConnectResult{}, err
 	}
@@ -526,11 +573,23 @@ func (r *Runtime) sftpInterrupt(sessionID string) {
 	}
 }
 
+// RunCommandOptions configures RunCommandWithOptions.
+type RunCommandOptions struct {
+	Directory      string
+	TimeoutMs      int64
+	MaxOutputBytes int
+}
+
 // RunCommand runs a remote command over the session. The timeout clamps into
-// [1, 300000] ms with a 60s default; the 2MiB stdout cap lives in the
-// sshclient exec layer. The session is marked busy for the whole call so the
-// reaper never closes it mid-command.
+// [1, 300000] ms with a 60s default. The session is marked busy for the whole
+// call so the reaper never closes it mid-command.
 func (r *Runtime) RunCommand(ctx context.Context, sessionID, command string, timeoutMs int64) (string, error) {
+	return r.RunCommandWithOptions(ctx, sessionID, command, RunCommandOptions{TimeoutMs: timeoutMs})
+}
+
+// RunCommandWithOptions runs a remote command with optional working directory
+// wrapping and combined stdout/stderr capture budget.
+func (r *Runtime) RunCommandWithOptions(ctx context.Context, sessionID, command string, opts RunCommandOptions) (string, error) {
 	done, err := r.begin(sessionID)
 	if err != nil {
 		return "", err
@@ -539,7 +598,103 @@ func (r *Runtime) RunCommand(ctx context.Context, sessionID, command string, tim
 	if r.manager == nil {
 		return "", &Error{Code: apperror.Unknown, Message: "Session manager is not initialised"}
 	}
-	return r.manager.Exec(sessionID, ctx, command, clampTimeout(timeoutMs))
+	execCmd := command
+	if opts.Directory != "" {
+		execCmd = "cd -- " + shellQuote(opts.Directory) + " && " + command
+	}
+	timeout := clampTimeout(opts.TimeoutMs)
+	maxBytes := opts.MaxOutputBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultCommandMaxOutputBytes
+	}
+	if dm, ok := r.manager.(DetailedExecManager); ok {
+		res, err := dm.ExecDetailed(sessionID, ctx, execCmd, sshclient.ExecOptions{
+			Timeout:        timeout,
+			MaxOutputBytes: maxBytes,
+		})
+		if err != nil {
+			return "", err
+		}
+		if res.Truncated {
+			return "", &Error{Code: apperror.Unknown, Message: formatTruncatedExec(res, maxBytes)}
+		}
+		out := formatExecStreams(res.Stdout, res.Stderr)
+		if res.HasExitCode && res.ExitCode != 0 {
+			out = appendExecNote(out, fmt.Sprintf("[exit code] %d", res.ExitCode))
+		}
+		return out, nil
+	}
+	return r.manager.Exec(sessionID, ctx, execCmd, timeout)
+}
+
+// JobStart launches a detached remote background job and returns its jobId
+// and startup message.
+func (r *Runtime) JobStart(ctx context.Context, sessionID, command, directory string) (JobStartResult, error) {
+	jobID := generateJobID()
+	script := buildJobStartScript(jobID, command, directory)
+	out, err := r.RunCommandWithOptions(ctx, sessionID, script, RunCommandOptions{TimeoutMs: JobStartTimeoutMs})
+	if err != nil {
+		return JobStartResult{}, err
+	}
+	return JobStartResult{OK: true, JobID: jobID, Message: strings.TrimSpace(out)}, nil
+}
+
+// JobStatus inspects a remote background job and returns state, metadata, and
+// a bounded output slice.
+func (r *Runtime) JobStatus(ctx context.Context, sessionID, jobID string, offset *int64, tailBytes, maxBytes int64) (string, error) {
+	if err := validateJobID(jobID); err != nil {
+		return "", err
+	}
+	script := buildJobStatusScript(jobID, offset, tailBytes, maxBytes)
+	return r.RunCommandWithOptions(ctx, sessionID, script, RunCommandOptions{TimeoutMs: JobStatusTimeoutMs})
+}
+
+// JobKill stops a running remote background job and its child processes.
+func (r *Runtime) JobKill(ctx context.Context, sessionID, jobID string) (string, error) {
+	if err := validateJobID(jobID); err != nil {
+		return "", err
+	}
+	script := buildJobKillScript(jobID)
+	return r.RunCommandWithOptions(ctx, sessionID, script, RunCommandOptions{TimeoutMs: JobKillTimeoutMs})
+}
+
+// JobList lists recent remote background jobs sorted by modification time.
+func (r *Runtime) JobList(ctx context.Context, sessionID string, limit int64) (string, error) {
+	script := buildJobListScript(limit)
+	return r.RunCommandWithOptions(ctx, sessionID, script, RunCommandOptions{TimeoutMs: JobListTimeoutMs})
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatExecStreams(stdout, stderr string) string {
+	if stderr == "" {
+		return stdout
+	}
+	if stdout == "" {
+		return "[stderr]\n" + stderr
+	}
+	if strings.HasSuffix(stdout, "\n") {
+		return stdout + "[stderr]\n" + stderr
+	}
+	return stdout + "\n[stderr]\n" + stderr
+}
+
+func appendExecNote(out, note string) string {
+	if out == "" {
+		return note
+	}
+	if strings.HasSuffix(out, "\n") {
+		return out + note
+	}
+	return out + "\n" + note
+}
+
+func formatTruncatedExec(res sshclient.ExecResult, maxOutputBytes int) string {
+	prefix := formatExecStreams(res.Stdout, res.Stderr)
+	note := fmt.Sprintf("[truncated] Output exceeded maxOutputBytes=%d; the command was aborted.", maxOutputBytes)
+	return appendExecNote(prefix, note)
 }
 
 // clampTimeout applies the run_command schema bounds: zero/negative falls
@@ -629,21 +784,27 @@ func (r *Runtime) SftpList(ctx context.Context, sessionID, remotePath string) (S
 // in-app Agent uses that so the GUI SFTP panel does not jump.
 func (r *Runtime) sftpList(ctx context.Context, sessionID, remotePath string, chdir bool) (SftpListResult, error) {
 	return withSessionSFTP(r, ctx, sessionID, func() (SftpListResult, error) {
+		var cwd string
 		listPath := remotePath
 		if chdir {
 			if remotePath != "" {
-				if _, err := r.sftp.Chdir(sessionID, remotePath); err != nil {
+				resolved, err := r.sftp.Chdir(sessionID, remotePath)
+				if err != nil {
 					return SftpListResult{}, err
 				}
+				cwd = resolved
 			}
 			listPath = ""
 		}
-		if err := ctx.Err(); err != nil {
-			return SftpListResult{}, err
-		}
-		cwd, err := r.sftp.Cwd(sessionID)
-		if err != nil {
-			return SftpListResult{}, err
+		if cwd == "" {
+			if err := ctx.Err(); err != nil {
+				return SftpListResult{}, err
+			}
+			var err error
+			cwd, err = r.sftp.Cwd(sessionID)
+			if err != nil {
+				return SftpListResult{}, err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return SftpListResult{}, err
@@ -668,11 +829,58 @@ func (r *Runtime) SftpRead(ctx context.Context, sessionID, remotePath string) (S
 	})
 }
 
+// SftpReadRange reads a byte slice from a remote text file starting at offset
+// for up to length bytes.
+func (r *Runtime) SftpReadRange(ctx context.Context, sessionID, remotePath string, offset, length int64) (SftpReadResult, error) {
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpReadResult, error) {
+		rs, ok := r.sftp.(RangeSFTP)
+		if !ok {
+			return SftpReadResult{}, &Error{Code: apperror.Unknown, Message: "Range read is unsupported by this SFTP service"}
+		}
+		res, err := rs.ReadTextRange(sessionID, remotePath, offset, length)
+		if err != nil {
+			return SftpReadResult{}, err
+		}
+		off := res.Offset
+		end := res.End
+		total := res.TotalSize
+		eof := res.EOF
+		return SftpReadResult{
+			Path:       res.Path,
+			Content:    res.Content,
+			Offset:     &off,
+			End:        &end,
+			TotalSize:  &total,
+			NextOffset: res.NextOffset,
+			EOF:        &eof,
+		}, nil
+	})
+}
+
 // SftpWrite writes UTF-8 text (512KiB cap) and returns the resolved remote
 // path of the written target.
 func (r *Runtime) SftpWrite(ctx context.Context, sessionID, remotePath, content string) (SftpWriteResult, error) {
 	return withSessionSFTP(r, ctx, sessionID, func() (SftpWriteResult, error) {
 		resolved, err := r.sftp.WriteText(sessionID, remotePath, content, MaxFileBytes)
+		if err != nil {
+			return SftpWriteResult{}, err
+		}
+		return SftpWriteResult{OK: true, Path: resolved}, nil
+	})
+}
+
+// SftpWriteWithOptions writes UTF-8 text (512KiB cap) with optional append
+// and newly-created file mode options.
+func (r *Runtime) SftpWriteWithOptions(ctx context.Context, sessionID, remotePath, content string, opts sftpservice.WriteTextOptions) (SftpWriteResult, error) {
+	if !opts.Append && opts.Mode == nil {
+		return r.SftpWrite(ctx, sessionID, remotePath, content)
+	}
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpWriteResult, error) {
+		ws, ok := r.sftp.(WriteOptionsSFTP)
+		if !ok {
+			return SftpWriteResult{}, &Error{Code: apperror.Unknown, Message: "Extended write options are unsupported by this SFTP service"}
+		}
+		resolved, err := ws.WriteTextWithOptions(sessionID, remotePath, content, MaxFileBytes, opts)
 		if err != nil {
 			return SftpWriteResult{}, err
 		}
@@ -697,14 +905,74 @@ func (r *Runtime) SftpUpload(ctx context.Context, sessionID, localPath, remoteNa
 	})
 }
 
-// SftpDownload downloads a remote file to a home-bound local path. The
-// service resolves the target against the home boundary before any local I/O
-// and requires the parent directory to already exist — no directory is ever
-// created here (Node parity: assertLocalPathUnderHome rejects a missing
-// parent before the download's mkdir), so a guard failure leaves no side
-// effect.
+// SftpUploadPath uploads a home-bound local file or directory tree to
+// remotePath (taking precedence over remoteName) or to remoteName under cwd.
+func (r *Runtime) SftpUploadPath(ctx context.Context, sessionID, localPath, remoteName, remotePath string) (SftpUploadResult, error) {
+	if remotePath == "" && !isLocalDir(localPath) {
+		return r.SftpUpload(ctx, sessionID, localPath, remoteName)
+	}
+	return withSessionSFTP(r, ctx, sessionID, func() (SftpUploadResult, error) {
+		ts, ok := r.sftp.(TreeSFTP)
+		if !ok {
+			return SftpUploadResult{}, &Error{Code: apperror.Unknown, Message: "Directory and path uploads are unsupported by this SFTP service"}
+		}
+		target := remotePath
+		if target == "" {
+			target = remoteName
+		}
+		res, err := ts.UploadPathTree(ctx, sessionID, localPath, target)
+		if err != nil {
+			return SftpUploadResult{}, err
+		}
+		ft := res.FilesTransferred
+		sk := res.Skipped
+		isDir := res.IsDirectory
+		var name *string
+		if remoteName != "" && remotePath == "" {
+			n := remoteName
+			name = &n
+		}
+		return SftpUploadResult{
+			OK:               true,
+			LocalPath:        localPath,
+			RemoteName:       name,
+			RemotePath:       res.TargetPath,
+			FilesTransferred: &ft,
+			Skipped:          &sk,
+			IsDirectory:      &isDir,
+		}, nil
+	})
+}
+
+func isLocalDir(localPath string) bool {
+	if localPath == "" {
+		return false
+	}
+	info, err := os.Stat(localPath)
+	return err == nil && info.IsDir()
+}
+
+// SftpDownload downloads a remote file or directory tree to a home-bound local
+// path.
 func (r *Runtime) SftpDownload(ctx context.Context, sessionID, remotePath, localPath string) (SftpDownloadResult, error) {
 	return withSessionSFTP(r, ctx, sessionID, func() (SftpDownloadResult, error) {
+		if ts, ok := r.sftp.(TreeSFTP); ok {
+			res, err := ts.DownloadPathTree(ctx, sessionID, remotePath, localPath)
+			if err != nil {
+				return SftpDownloadResult{}, err
+			}
+			ft := res.FilesTransferred
+			sk := res.Skipped
+			isDir := res.IsDirectory
+			return SftpDownloadResult{
+				OK:               true,
+				RemotePath:       remotePath,
+				LocalPath:        localPath,
+				FilesTransferred: &ft,
+				Skipped:          &sk,
+				IsDirectory:      &isDir,
+			}, nil
+		}
 		if err := r.sftp.Download(sessionID, remotePath, localPath); err != nil {
 			return SftpDownloadResult{}, err
 		}

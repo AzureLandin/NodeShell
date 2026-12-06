@@ -160,7 +160,7 @@ func NewService(d ServiceDeps) *Service {
 // host (GUI) or already connected the MCP session.
 func Sensitive(tool string) bool {
 	switch tool {
-	case "bash", "sftp_write", "run_command", "sftp_upload", "sftp_download":
+	case "bash", "sftp_write", "run_command", "sftp_upload", "sftp_download", "job_start", "job_kill":
 		return true
 	default:
 		return false

@@ -73,8 +73,8 @@ try {
   }
   if (-not $toolsLine) { throw "missing tools/list response (id=2)`n--- stdout ---`n$out" }
   $toolNames = [regex]::Matches($toolsLine, '"name"\s*:')
-  if ($toolNames.Count -ne 10) {
-    throw "expected 10 tools, got $($toolNames.Count)`n--- tools line ---`n$toolsLine"
+  if ($toolNames.Count -ne 14) {
+    throw "expected 14 tools, got $($toolNames.Count)`n--- tools line ---`n$toolsLine"
   }
   if (-not $pingLine) { throw "missing ping response (id=3)`n--- stdout ---`n$out" }
   Write-Host 'MCP smoke OK'

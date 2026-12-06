@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"os"
 
 	"nodeshell/internal/apperror"
 	"nodeshell/internal/permission"
@@ -54,10 +56,16 @@ type SftpListResult struct {
 	Entries []sftpservice.Entry `json:"entries"`
 }
 
-// SftpReadResult is the sftp_read result (resolved path + content).
+// SftpReadResult is the sftp_read result (resolved path + content, with
+// optional range metadata when offset/length is supplied).
 type SftpReadResult struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	Offset     *int64 `json:"offset,omitempty"`
+	End        *int64 `json:"end,omitempty"`
+	TotalSize  *int64 `json:"totalSize,omitempty"`
+	NextOffset *int64 `json:"nextOffset,omitempty"`
+	EOF        *bool  `json:"eof,omitempty"`
 }
 
 // SftpWriteResult is the sftp_write result (resolved path).
@@ -69,16 +77,30 @@ type SftpWriteResult struct {
 // SftpUploadResult is the sftp_upload result; RemoteName is omitted when the
 // caller did not provide one.
 type SftpUploadResult struct {
-	OK         bool    `json:"ok"`
-	LocalPath  string  `json:"localPath"`
-	RemoteName *string `json:"remoteName,omitempty"`
+	OK               bool    `json:"ok"`
+	LocalPath        string  `json:"localPath"`
+	RemoteName       *string `json:"remoteName,omitempty"`
+	RemotePath       string  `json:"remotePath,omitempty"`
+	FilesTransferred *int    `json:"filesTransferred,omitempty"`
+	Skipped          *int    `json:"skipped,omitempty"`
+	IsDirectory      *bool   `json:"isDirectory,omitempty"`
 }
 
 // SftpDownloadResult is the sftp_download result.
 type SftpDownloadResult struct {
-	OK         bool   `json:"ok"`
-	RemotePath string `json:"remotePath"`
-	LocalPath  string `json:"localPath"`
+	OK               bool   `json:"ok"`
+	RemotePath       string `json:"remotePath"`
+	LocalPath        string `json:"localPath"`
+	FilesTransferred *int   `json:"filesTransferred,omitempty"`
+	Skipped          *int   `json:"skipped,omitempty"`
+	IsDirectory      *bool  `json:"isDirectory,omitempty"`
+}
+
+// JobStartResult is the job_start result.
+type JobStartResult struct {
+	OK      bool   `json:"ok"`
+	JobID   string `json:"jobId"`
+	Message string `json:"message"`
 }
 
 // Tool definitions: names, descriptions and inputSchemas are byte-compatible
@@ -110,7 +132,7 @@ func Tools() []Tool {
 		{
 			Name:        "run_command",
 			Description: "Run a non-interactive command on the remote host via SSH exec (not PTY).",
-			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Shell command to execute"},"timeoutMs":{"type":"integer","exclusiveMinimum":0,"maximum":300000}},"required":["sessionId","command"]}`),
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Shell command to execute"},"directory":{"type":"string","description":"Working directory for command execution"},"timeoutMs":{"type":"integer","exclusiveMinimum":0,"maximum":300000},"maxOutputBytes":{"type":"integer","exclusiveMinimum":0,"maximum":104857600,"description":"Maximum combined stdout/stderr bytes to capture (default 10485760)"}},"required":["sessionId","command"]}`),
 		},
 		{
 			Name:        "sftp_list",
@@ -120,22 +142,42 @@ func Tools() []Tool {
 		{
 			Name:        "sftp_read",
 			Description: "Read a remote text file (max 512KB).",
-			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"}},"required":["sessionId","path"]}`),
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0,"description":"Byte offset to start reading from"},"length":{"type":"integer","exclusiveMinimum":0,"maximum":524288,"description":"Maximum bytes to read (default 65536, max 524288)"}},"required":["sessionId","path"]}`),
 		},
 		{
 			Name:        "sftp_write",
 			Description: "Write UTF-8 text to a remote file (creates/overwrites).",
-			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["sessionId","path","content"]}`),
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean","description":"Append to the file instead of overwriting"},"mode":{"type":"integer","minimum":0,"maximum":4095,"description":"POSIX file permission bits for newly created files (0-4095)"}},"required":["sessionId","path","content"]}`),
 		},
 		{
 			Name:        "sftp_upload",
-			Description: "Upload a local file under the user home directory to the remote session current directory.",
-			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"localPath":{"type":"string","description":"Absolute local path under the user home directory"},"remoteName":{"type":"string"}},"required":["sessionId","localPath"]}`),
+			Description: "Upload a local file or directory (max 2000 files, symlinks skipped) under the user home directory to the remote host.",
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"localPath":{"type":"string","description":"Absolute local path under the user home directory"},"remoteName":{"type":"string"},"remotePath":{"type":"string","description":"Target remote path (absolute or relative to cwd); takes precedence over remoteName"}},"required":["sessionId","localPath"]}`),
 		},
 		{
 			Name:        "sftp_download",
-			Description: "Download a remote file to a local path under the user home directory.",
+			Description: "Download a remote file or directory (max 2000 files, symlinks skipped) to a local path under the user home directory.",
 			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"remotePath":{"type":"string"},"localPath":{"type":"string","description":"Absolute local path under the user home directory"}},"required":["sessionId","remotePath","localPath"]}`),
+		},
+		{
+			Name:        "job_start",
+			Description: "Start a long-running command in the background on the remote host and return a job id immediately. Use job_status to read its output and exit code, job_kill to stop it.",
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Command to run in the background"},"directory":{"type":"string","description":"Working directory for the command"}},"required":["sessionId","command"]}`),
+		},
+		{
+			Name:        "job_status",
+			Description: "Show state (running/exited/killed/lost), exit code, elapsed time and output of a background job.",
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"jobId":{"type":"string","description":"Job id returned by job_start"},"offset":{"type":"integer","minimum":0,"description":"Byte offset to read output from (omit for tail mode)"},"tailBytes":{"type":"integer","exclusiveMinimum":0,"description":"Without offset: trailing bytes of output to show (default 8192)"},"maxBytes":{"type":"integer","exclusiveMinimum":0,"maximum":524288,"description":"Maximum output bytes to return in one call (default 65536, max 524288)"}},"required":["sessionId","jobId"]}`),
+		},
+		{
+			Name:        "job_kill",
+			Description: "Stop a running background job (SIGTERM, then SIGKILL after 5s), including its child processes.",
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"jobId":{"type":"string","description":"Job id returned by job_start"}},"required":["sessionId","jobId"]}`),
+		},
+		{
+			Name:        "job_list",
+			Description: "List recent background jobs on the remote host with their state. Finished jobs are pruned after 7 days.",
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum jobs to list (default 20)"}},"required":["sessionId"]}`),
 		},
 	}
 }
@@ -180,6 +222,10 @@ var toolHandlers = map[string]toolHandler{
 	"sftp_write":         handleSftpWrite,
 	"sftp_upload":        handleSftpUpload,
 	"sftp_download":      handleSftpDownload,
+	"job_start":          handleJobStart,
+	"job_status":         handleJobStatus,
+	"job_kill":           handleJobKill,
+	"job_list":           handleJobList,
 }
 
 func handleListHosts(r *Runtime, _ context.Context, _ map[string]any, _ CallOpts) (any, error) {
@@ -226,7 +272,15 @@ func handleRunCommand(r *Runtime, ctx context.Context, args map[string]any, opts
 	if err != nil {
 		return nil, toolArgError(name, err)
 	}
-	timeoutMs, err := argTimeoutMs(args)
+	directory, err := argStringOpt(args, "directory")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	timeoutMs, _, err := argIntOptRange(args, "timeoutMs", DefaultCommandTimeoutMs, MinCommandTimeoutMs, MaxCommandTimeoutMs)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	maxOutputBytes, _, err := argIntOptRange(args, "maxOutputBytes", DefaultCommandMaxOutputBytes, MinCommandMaxOutputBytes, MaxCommandMaxOutputBytes)
 	if err != nil {
 		return nil, toolArgError(name, err)
 	}
@@ -235,7 +289,11 @@ func handleRunCommand(r *Runtime, ctx context.Context, args map[string]any, opts
 	if err := r.authorize(ctx, opts, name, sessionID, permission.Truncate(command), ""); err != nil {
 		return nil, err
 	}
-	return r.RunCommand(ctx, sessionID, command, timeoutMs)
+	return r.RunCommandWithOptions(ctx, sessionID, command, RunCommandOptions{
+		Directory:      directory,
+		TimeoutMs:      timeoutMs,
+		MaxOutputBytes: int(maxOutputBytes),
+	})
 }
 
 func handleSftpList(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
@@ -261,7 +319,18 @@ func handleSftpRead(r *Runtime, ctx context.Context, args map[string]any, _ Call
 	if err != nil {
 		return nil, toolArgError(name, err)
 	}
-	return r.SftpRead(ctx, sessionID, remotePath)
+	offset, hasOffset, err := argIntOptRange(args, "offset", 0, 0, math.MaxInt64)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	length, hasLength, err := argIntOptRange(args, "length", DefaultReadRangeBytes, 1, MaxFileBytes)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if !hasOffset && !hasLength {
+		return r.SftpRead(ctx, sessionID, remotePath)
+	}
+	return r.SftpReadRange(ctx, sessionID, remotePath, offset, length)
 }
 
 func handleSftpWrite(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
@@ -278,12 +347,29 @@ func handleSftpWrite(r *Runtime, ctx context.Context, args map[string]any, opts 
 	if err != nil {
 		return nil, toolArgError(name, err)
 	}
+	appendMode, err := argBoolOpt(args, "append")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	modeVal, hasMode, err := argIntOptRange(args, "mode", 0, 0, 0o7777)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
 	detail := fmt.Sprintf("%d bytes", len(content))
 	if err := r.authorize(ctx, opts, name, sessionID, remotePath, detail); err != nil {
 		return nil, err
 	}
-	// SftpWrite still enforces the remote size cap and session lookup.
-	return r.SftpWrite(ctx, sessionID, remotePath, content)
+	if !appendMode && !hasMode {
+		// SftpWrite still enforces the remote size cap and session lookup.
+		return r.SftpWrite(ctx, sessionID, remotePath, content)
+	}
+	var writeOpts sftpservice.WriteTextOptions
+	writeOpts.Append = appendMode
+	if hasMode {
+		m := os.FileMode(modeVal)
+		writeOpts.Mode = &m
+	}
+	return r.SftpWriteWithOptions(ctx, sessionID, remotePath, content, writeOpts)
 }
 
 func handleSftpUpload(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
@@ -300,11 +386,22 @@ func handleSftpUpload(r *Runtime, ctx context.Context, args map[string]any, opts
 	if err != nil {
 		return nil, toolArgError(name, err)
 	}
-	if err := r.authorize(ctx, opts, name, sessionID, localPath, remoteName); err != nil {
+	remotePath, err := argStringOpt(args, "remotePath")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	detail := remoteName
+	if remotePath != "" {
+		detail = remotePath
+	}
+	if err := r.authorize(ctx, opts, name, sessionID, localPath, detail); err != nil {
 		return nil, err
 	}
-	// SftpUpload still rejects paths outside the user home directory.
-	return r.SftpUpload(ctx, sessionID, localPath, remoteName)
+	if remotePath == "" && !isLocalDir(localPath) {
+		// SftpUpload still rejects paths outside the user home directory.
+		return r.SftpUpload(ctx, sessionID, localPath, remoteName)
+	}
+	return r.SftpUploadPath(ctx, sessionID, localPath, remoteName, remotePath)
 }
 
 func handleSftpDownload(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
@@ -326,6 +423,86 @@ func handleSftpDownload(r *Runtime, ctx context.Context, args map[string]any, op
 	}
 	// SftpDownload still rejects paths outside the user home directory.
 	return r.SftpDownload(ctx, sessionID, remotePath, localPath)
+}
+
+func handleJobStart(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "job_start"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	command, err := argString(args, "command")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	directory, err := argStringOpt(args, "directory")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if err := r.authorize(ctx, opts, name, sessionID, permission.Truncate(command), directory); err != nil {
+		return nil, err
+	}
+	return r.JobStart(ctx, sessionID, command, directory)
+}
+
+func handleJobStatus(r *Runtime, ctx context.Context, args map[string]any, _ CallOpts) (any, error) {
+	const name = "job_status"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	jobID, err := argString(args, "jobId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if err := validateJobID(jobID); err != nil {
+		return nil, err
+	}
+	offset, err := argInt64PtrOpt(args, "offset", 0, math.MaxInt64)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	tailBytes, _, err := argIntOptRange(args, "tailBytes", DefaultJobTailBytes, 1, math.MaxInt64)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	maxBytes, _, err := argIntOptRange(args, "maxBytes", DefaultJobMaxBytes, 1, MaxJobMaxBytes)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	return r.JobStatus(ctx, sessionID, jobID, offset, tailBytes, maxBytes)
+}
+
+func handleJobKill(r *Runtime, ctx context.Context, args map[string]any, opts CallOpts) (any, error) {
+	const name = "job_kill"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	jobID, err := argString(args, "jobId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if err := validateJobID(jobID); err != nil {
+		return nil, err
+	}
+	if err := r.authorize(ctx, opts, name, sessionID, jobID, ""); err != nil {
+		return nil, err
+	}
+	return r.JobKill(ctx, sessionID, jobID)
+}
+
+func handleJobList(r *Runtime, ctx context.Context, args map[string]any, _ CallOpts) (any, error) {
+	const name = "job_list"
+	sessionID, err := argString(args, "sessionId")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	limit, _, err := argIntOptRange(args, "limit", DefaultJobListLimit, MinJobListLimit, MaxJobListLimit)
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	return r.JobList(ctx, sessionID, limit)
 }
 
 // toolArgError wraps an argument-validation failure with the tool name. The
@@ -402,19 +579,27 @@ func argIntOpt(args map[string]any, key string) (int64, error) {
 	}
 }
 
-// argTimeoutMs reads the optional run_command timeoutMs: absent defaults to
-// 60s; present must be an integer within [1, 300000] — strict, never clamped
-// (draft-07 exclusiveMinimum 0 / maximum 300000 parity).
-func argTimeoutMs(args map[string]any) (int64, error) {
-	if _, ok := args["timeoutMs"]; !ok {
-		return DefaultCommandTimeoutMs, nil
+// argIntOptRange reads an optional integer argument and enforces [minVal, maxVal].
+func argIntOptRange(args map[string]any, key string, defaultVal, minVal, maxVal int64) (int64, bool, error) {
+	if _, ok := args[key]; !ok {
+		return defaultVal, false, nil
 	}
-	ms, err := argIntOpt(args, "timeoutMs")
+	v, err := argIntOpt(args, key)
 	if err != nil {
-		return 0, err
+		return 0, true, err
 	}
-	if ms < MinCommandTimeoutMs || ms > MaxCommandTimeoutMs {
-		return 0, fmt.Errorf("argument %q is out of range", "timeoutMs")
+	if v < minVal || v > maxVal {
+		return 0, true, fmt.Errorf("argument %q is out of range", key)
 	}
-	return ms, nil
+	return v, true, nil
+}
+
+// argInt64PtrOpt reads an optional integer argument and returns nil when absent,
+// or a pointer to the validated value within [minVal, maxVal].
+func argInt64PtrOpt(args map[string]any, key string, minVal, maxVal int64) (*int64, error) {
+	v, ok, err := argIntOptRange(args, key, 0, minVal, maxVal)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &v, nil
 }

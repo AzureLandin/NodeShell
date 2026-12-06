@@ -43,8 +43,11 @@ func (a *sftpClientAdapter) Lstat(path string) (os.FileInfo, error)     { return
 func (a *sftpClientAdapter) RealPath(path string) (string, error)       { return a.c.RealPath(path) }
 func (a *sftpClientAdapter) Open(path string) (io.ReadCloser, error)    { return a.c.Open(path) }
 func (a *sftpClientAdapter) Create(path string) (io.WriteCloser, error) { return a.c.Create(path) }
-func (a *sftpClientAdapter) Mkdir(path string) error                    { return a.c.Mkdir(path) }
-func (a *sftpClientAdapter) Remove(path string) error                   { return a.c.Remove(path) }
+func (a *sftpClientAdapter) OpenFile(path string, f int) (io.WriteCloser, error) {
+	return a.c.OpenFile(path, f)
+}
+func (a *sftpClientAdapter) Mkdir(path string) error  { return a.c.Mkdir(path) }
+func (a *sftpClientAdapter) Remove(path string) error { return a.c.Remove(path) }
 func (a *sftpClientAdapter) RemoveDirectory(path string) error {
 	return a.c.RemoveDirectory(path)
 }
@@ -66,7 +69,13 @@ func (a *sftpClientAdapter) Close() error { return a.c.Close() }
 // over the SSH connection; tests swap it to observe open/close bookkeeping
 // without a real transport.
 var newSFTPClient = func(client *ssh.Client) (SFTPClient, error) {
-	c, err := sftp.NewClient(client)
+	c, err := sftp.NewClient(
+		client,
+		sftp.UseConcurrentReads(true),
+		sftp.UseConcurrentWrites(true),
+		sftp.MaxConcurrentRequestsPerFile(64),
+		sftp.MaxPacket(32768),
+	)
 	if err != nil {
 		return nil, err
 	}

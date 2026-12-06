@@ -1451,3 +1451,204 @@ func TestExecPreCancelledCtx(t *testing.T) {
 		t.Fatalf("sessions opened = %d, want 1 (pre-cancelled Exec must not open a channel)", opened)
 	}
 }
+
+func TestConnectNoShellSkipsShellSession(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.ExitExec("out", "err", 7))
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	opts := baseOptions(t, srv, keys)
+	opts.NoShell = true
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect(NoShell): %v", err)
+	}
+	defer sess.Close()
+
+	if opened := srv.TotalSessionsOpened(); opened != 0 {
+		t.Fatalf("sessions opened = %d, want 0 (NoShell must not open shell/PTY)", opened)
+	}
+	if sess.Stdout() != nil || sess.Stderr() != nil {
+		t.Fatalf("NoShell Stdout/Stderr must be nil, got (%v, %v)", sess.Stdout(), sess.Stderr())
+	}
+	if _, err := sess.Write([]byte("hi")); err == nil {
+		t.Fatal("Write on NoShell session must fail")
+	} else {
+		assertErrorCode(t, err, apperror.Unknown)
+	}
+	if err := sess.Resize(80, 24); err == nil {
+		t.Fatal("Resize on NoShell session must fail")
+	} else {
+		assertErrorCode(t, err, apperror.Unknown)
+	}
+
+	res, err := sess.ExecDetailed(context.Background(), "cmd", ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("ExecDetailed on NoShell: %v", err)
+	}
+	if res.Stdout != "out" || res.Stderr != "err" || !res.HasExitCode || res.ExitCode != 7 || res.Truncated {
+		t.Fatalf("ExecDetailed = %+v, want stdout=out stderr=err exit=7", res)
+	}
+	if opened := srv.TotalSessionsOpened(); opened != 1 {
+		t.Fatalf("sessions opened after 1 exec = %d, want 1", opened)
+	}
+}
+
+func TestConnectNoShellSupportsSFTPAndWaitUnblocksOnRemoteClose(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.EnableSFTP(t.TempDir(), false)
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	opts := baseOptions(t, srv, keys)
+	opts.NoShell = true
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect(NoShell): %v", err)
+	}
+	defer sess.Close()
+
+	if opened := srv.TotalSessionsOpened(); opened != 0 {
+		t.Fatalf("sessions opened = %d, want 0", opened)
+	}
+	sftpCli, err := sess.NewSFTPClient()
+	if err != nil {
+		t.Fatalf("NewSFTPClient: %v", err)
+	}
+	if _, err := sftpCli.RealPath("."); err != nil {
+		t.Fatalf("RealPath: %v", err)
+	}
+	_ = sftpCli.Close()
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- sess.Wait() }()
+	srv.CloseConnections()
+
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("NoShell Wait() did not unblock on remote close")
+	}
+}
+
+func TestExecDetailedCapturesOutputsAndExitCode(t *testing.T) {
+	t.Run("zero exit", func(t *testing.T) {
+		srv := sshtest.New(t)
+		srv.SetPasswordOK(func(user, pass string) bool { return true })
+		srv.SetOnExec(sshtest.ExitExec("hello\n", "warn\n", 0))
+		keys := newMemoryHostKeys()
+		keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+		sess, err := Connect(context.Background(), baseOptions(t, srv, keys))
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.ExecDetailed(context.Background(), "ok", ExecOptions{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("ExecDetailed: %v", err)
+		}
+		if res.Stdout != "hello\n" || res.Stderr != "warn\n" || !res.HasExitCode || res.ExitCode != 0 || res.Truncated {
+			t.Fatalf("ExecDetailed = %+v", res)
+		}
+	})
+
+	t.Run("non-zero exit preserves stdout stderr and code", func(t *testing.T) {
+		srv := sshtest.New(t)
+		srv.SetPasswordOK(func(user, pass string) bool { return true })
+		srv.SetOnExec(sshtest.ExitExec("partial", "failure details", 42))
+		keys := newMemoryHostKeys()
+		keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+		sess, err := Connect(context.Background(), baseOptions(t, srv, keys))
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.ExecDetailed(context.Background(), "fail", ExecOptions{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("ExecDetailed must return nil error on ExitError, got: %v", err)
+		}
+		if res.Stdout != "partial" || res.Stderr != "failure details" || !res.HasExitCode || res.ExitCode != 42 || res.Truncated {
+			t.Fatalf("ExecDetailed = %+v", res)
+		}
+	})
+}
+
+func TestExecDetailedTruncation(t *testing.T) {
+	if DefaultDetailedMaxExecBytes != 10*1024*1024 {
+		t.Fatalf("DefaultDetailedMaxExecBytes = %d, want 10MiB", DefaultDetailedMaxExecBytes)
+	}
+
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.ExitExec(strings.Repeat("a", 80), strings.Repeat("b", 80), 0))
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	opts := baseOptions(t, srv, keys)
+	opts.NoShell = true
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+
+	before := runtime.NumGoroutine()
+	res, err := sess.ExecDetailed(context.Background(), "flood", ExecOptions{
+		Timeout:        5 * time.Second,
+		MaxOutputBytes: 100,
+	})
+	if err != nil {
+		t.Fatalf("ExecDetailed: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("Truncated = false, want true (res=%+v)", res)
+	}
+	if total := len(res.Stdout) + len(res.Stderr); total > 100 || total == 0 {
+		t.Fatalf("combined captured bytes = %d, want in (0, 100]", total)
+	}
+	waitForGoroutines(t, before, 3*time.Second)
+}
+
+func TestExecDetailedTimeoutAndCancel(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.SetOnExec(sshtest.StallExec)
+	keys := newMemoryHostKeys()
+	keys.seed(mustHost(t, srv), mustPort(t, srv), srv.HostKeyFingerprint())
+
+	opts := baseOptions(t, srv, keys)
+	opts.NoShell = true
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+
+	before := runtime.NumGoroutine()
+	_, err = sess.ExecDetailed(context.Background(), "hang", ExecOptions{Timeout: 200 * time.Millisecond})
+	assertErrorCode(t, err, apperror.Timeout)
+	waitForGoroutines(t, before, 3*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := sess.ExecDetailed(ctx, "hang", ExecOptions{Timeout: 30 * time.Second})
+		done <- err
+	}()
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		assertErrorCode(t, err, apperror.Cancelled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecDetailed did not return after cancel")
+	}
+	waitForGoroutines(t, before, 3*time.Second)
+}

@@ -88,8 +88,8 @@ func TestRunMCPHandshake(t *testing.T) {
 		t.Fatalf("initialize protocolVersion = %v", r["protocolVersion"])
 	}
 	tools := resultOf(t, msgs[1])["tools"].([]any)
-	if len(tools) != 10 {
-		t.Fatalf("tools count = %d, want 10", len(tools))
+	if len(tools) != 14 {
+		t.Fatalf("tools count = %d, want 14", len(tools))
 	}
 	text := toolText(t, resultOf(t, msgs[2]))
 	var hosts []map[string]any

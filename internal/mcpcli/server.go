@@ -68,6 +68,7 @@ type rpcError struct {
 type Server struct {
 	rt     *Runtime
 	out    io.Writer
+	outMu  sync.Mutex
 	errOut io.Writer
 	tools  map[string]Tool
 	order  []string
@@ -101,14 +102,45 @@ func NewServer(rt *Runtime, out io.Writer, errOut io.Writer) *Server {
 // goroutine so a cancelled ctx unblocks a client that holds stdin open, and
 // so cancel notifications are observed while tools/call is blocked in SSH.
 //
-// On stdin EOF or a read error the serve context is cancelled immediately so
-// the in-flight remote command stops before teardown (DisposeAll).
+// On stdin EOF or a read error the serve context is cancelled immediately when
+// a tools/call is in flight; on clean EOF with non-busy or fast-finishing
+// workers, Serve waits for all worker goroutines before cancelling serveCtx.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 
+	var wg sync.WaitGroup
+	var writeErrMu sync.Mutex
+	var writeErr error
+	reportWriteErr := func(err error) {
+		if err == nil {
+			return
+		}
+		writeErrMu.Lock()
+		if writeErr == nil {
+			writeErr = err
+		}
+		writeErrMu.Unlock()
+		cancelServe()
+	}
+
 	lines, readErrCh := s.startReader(in, serveCtx, cancelServe)
-	return s.serveLoop(serveCtx, lines, readErrCh)
+	err := s.serveLoop(serveCtx, &wg, reportWriteErr, lines, readErrCh)
+	if err != nil {
+		// Unblock any running tool workers if the loop failed synchronously.
+		cancelServe()
+	}
+	wg.Wait()
+	if err != nil {
+		return err
+	}
+	writeErrMu.Lock()
+	wErr := writeErr
+	writeErrMu.Unlock()
+	if wErr != nil {
+		return s.fail(wErr)
+	}
+	return nil
 }
 
 // startReader pumps raw records from in on its own goroutine. Closing stdin
@@ -177,7 +209,7 @@ func sendLine(ctx context.Context, lines chan<- lineResult, res lineResult) bool
 // serveLoop consumes reader records until the session ends normally (context
 // cancelled or channel closed, both nil unless a read error is pending) or
 // abnormally (an error returned through fail).
-func (s *Server) serveLoop(ctx context.Context, lines <-chan lineResult, readErrCh <-chan error) error {
+func (s *Server) serveLoop(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), lines <-chan lineResult, readErrCh <-chan error) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -186,7 +218,7 @@ func (s *Server) serveLoop(ctx context.Context, lines <-chan lineResult, readErr
 			if !ok {
 				return s.finish(readErrCh)
 			}
-			if err := s.handleFrame(ctx, r); err != nil {
+			if err := s.handleFrame(ctx, wg, onWriteErr, r); err != nil {
 				return s.fail(err)
 			}
 			if errors.Is(r.err, io.EOF) {
@@ -207,14 +239,14 @@ func (s *Server) finish(readErrCh <-chan error) error {
 
 // handleFrame applies one reader record: a non-EOF read error fails the
 // session, a blank record is skipped, and a payload is dispatched.
-func (s *Server) handleFrame(ctx context.Context, r lineResult) error {
+func (s *Server) handleFrame(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), r lineResult) error {
 	if r.err != nil && !errors.Is(r.err, io.EOF) {
 		return r.err
 	}
 	if len(r.line) == 0 {
 		return nil
 	}
-	return s.handleLine(ctx, r.line)
+	return s.handleLine(ctx, wg, onWriteErr, r.line)
 }
 
 // fail logs the reason a session ended abnormally to errOut (never stdout)
@@ -337,7 +369,7 @@ func (s *Server) handleCancelled(params json.RawMessage) {
 }
 
 // handleLine parses and dispatches one request line.
-func (s *Server) handleLine(ctx context.Context, line []byte) error {
+func (s *Server) handleLine(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), line []byte) error {
 	trimmed := bytes.TrimLeft(line, " \t\r")
 	if len(trimmed) == 0 {
 		return nil
@@ -364,12 +396,12 @@ func (s *Server) handleLine(ctx context.Context, line []byte) error {
 		// Notifications never get a response; cancel was handled on the reader.
 		return nil
 	}
-	return s.handleRequest(ctx, msg)
+	return s.handleRequest(ctx, wg, onWriteErr, msg)
 }
 
 // handleRequest dispatches one request with an id. Unknown methods are
 // spec-correct JSON-RPC -32601 (the MCP SDK conflates this with -32602).
-func (s *Server) handleRequest(ctx context.Context, msg rpcMessage) error {
+func (s *Server) handleRequest(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), msg rpcMessage) error {
 	switch msg.Method {
 	case "initialize":
 		return s.handleInitialize(msg.ID)
@@ -378,7 +410,7 @@ func (s *Server) handleRequest(ctx context.Context, msg rpcMessage) error {
 	case "tools/list":
 		return s.handleToolsList(msg.ID)
 	case "tools/call":
-		return s.handleToolsCall(ctx, msg.ID, msg.Params)
+		return s.handleToolsCall(ctx, wg, onWriteErr, msg.ID, msg.Params)
 	default:
 		return s.writeError(msg.ID, -32601, "Method not found")
 	}
@@ -411,15 +443,17 @@ func (s *Server) handleToolsList(id json.RawMessage) error {
 	return s.writeResult(id, map[string]any{"tools": tools})
 }
 
-// handleToolsCall dispatches one tool invocation. Argument validation lives
-// in Runtime.Call and, like the TS zod handler, surfaces as a tool error
-// result (isError), never a JSON-RPC error. An unknown tool name is a
-// JSON-RPC Invalid params error (SDK parity).
+// handleToolsCall dispatches one tool invocation concurrently. Parameter
+// decoding and inflight registration happen synchronously before spawning the
+// worker goroutine so subsequent requests (or notifications/cancelled) can be
+// processed immediately without blocking the serve loop. Argument validation
+// lives in Runtime.Call and surfaces as a tool error result (isError), never a
+// JSON-RPC error. An unknown tool name is a JSON-RPC Invalid params error.
 //
 // A per-request context is registered so notifications/cancelled (and serve
 // shutdown / stdin EOF) can abort the remote SSH exec. When that context is
 // cancelled, no JSON-RPC response is written (MCP cancellation rules).
-func (s *Server) handleToolsCall(ctx context.Context, id json.RawMessage, params json.RawMessage) error {
+func (s *Server) handleToolsCall(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), id json.RawMessage, params json.RawMessage) error {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -442,28 +476,39 @@ func (s *Server) handleToolsCall(ctx context.Context, id json.RawMessage, params
 	s.inflightMu.Lock()
 	s.inflight[key] = cancel
 	s.inflightMu.Unlock()
-	defer func() {
-		cancel()
-		s.inflightMu.Lock()
-		delete(s.inflight, key)
-		s.inflightMu.Unlock()
-	}()
 
-	result, err := s.rt.Call(reqCtx, p.Name, args)
-	if reqCtx.Err() != nil {
-		// Cancelled by notifications/cancelled or transport shutdown — do not
-		// respond (MCP: receivers SHOULD free resources and not send a result).
-		return nil
-	}
-	if err != nil {
-		return s.writeResult(id, toolErrorResult(err))
-	}
-	return s.writeResult(id, textResult(result))
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			cancel()
+			s.inflightMu.Lock()
+			delete(s.inflight, key)
+			s.inflightMu.Unlock()
+		}()
+
+		result, err := s.rt.Call(reqCtx, p.Name, args)
+		if reqCtx.Err() != nil {
+			// Cancelled by notifications/cancelled or transport shutdown — do not
+			// respond (MCP: receivers SHOULD free resources and not send a result).
+			return
+		}
+		var writeErr error
+		if err != nil {
+			writeErr = s.writeResult(id, toolErrorResult(err))
+		} else {
+			writeErr = s.writeResult(id, textResult(result))
+		}
+		if writeErr != nil && onWriteErr != nil {
+			onWriteErr(writeErr)
+		}
+	}()
+	return nil
 }
 
-// textResult wraps data in the MCP text content block exactly like the TS
-// server's text(): strings pass through verbatim, everything else is
-// JSON.stringify(data, null, 2) (MarshalIndent, two spaces).
+// textResult wraps data in the MCP text content block: strings pass through
+// verbatim, while structured values are serialized as compact JSON to reduce
+// token overhead.
 func textResult(data any) map[string]any {
 	return map[string]any{
 		"content": []map[string]any{{"type": "text", "text": textOf(data)}},
@@ -474,7 +519,7 @@ func textOf(data any) string {
 	if s, ok := data.(string); ok {
 		return s
 	}
-	b, err := json.MarshalIndent(data, "", "  ")
+	b, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Sprintf("%v", data)
 	}
@@ -515,6 +560,8 @@ func (s *Server) write(resp rpcResponse) error {
 		return err
 	}
 	b = append(b, '\n')
+	s.outMu.Lock()
 	_, err = s.out.Write(b)
+	s.outMu.Unlock()
 	return err
 }

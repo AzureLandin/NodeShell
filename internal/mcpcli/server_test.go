@@ -317,7 +317,8 @@ func TestServeToolsList(t *testing.T) {
 		t.Fatalf("result.tools missing: %v", r)
 	}
 	want := []string{"list_hosts", "list_sessions", "connect_host", "disconnect_session",
-		"run_command", "sftp_list", "sftp_read", "sftp_write", "sftp_upload", "sftp_download"}
+		"run_command", "sftp_list", "sftp_read", "sftp_write", "sftp_upload", "sftp_download",
+		"job_start", "job_status", "job_kill", "job_list"}
 	if len(tools) != len(want) {
 		t.Fatalf("tools count = %d, want %d", len(tools), len(want))
 	}
@@ -341,6 +342,9 @@ func TestServeToolsCallListHosts(t *testing.T) {
 		t.Fatalf("list_hosts must not be an error result: %v", r)
 	}
 	text := toolText(t, r)
+	if strings.Contains(text, "\n") {
+		t.Fatalf("list_hosts content must be compact JSON without newlines, got %q", text)
+	}
 	var hosts []map[string]any
 	if err := json.Unmarshal([]byte(text), &hosts); err != nil {
 		t.Fatalf("list_hosts content must be JSON: %v (%q)", err, text)
@@ -801,4 +805,128 @@ func TestServeOversizedLineDuringBusyCallPreservesError(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return after oversized line")
 	}
+}
+
+type gateManager struct {
+	*fakeManager
+	onExec func(sessionID string, ctx context.Context, command string)
+}
+
+func (m *gateManager) Exec(sessionID string, ctx context.Context, command string, timeout time.Duration) (string, error) {
+	if m.onExec != nil {
+		m.onExec(sessionID, ctx, command)
+	}
+	return m.fakeManager.Exec(sessionID, ctx, command, timeout)
+}
+
+// TestServeConcurrentToolsCalls verifies that a blocked tools/call does not
+// stall the serve loop: a second tools/call is dispatched concurrently and
+// unblocks the first, and both atomic JSON responses arrive on stdout.
+func TestServeConcurrentToolsCalls(t *testing.T) {
+	fm := newFakeManager()
+	fm.execOut = "ok"
+
+	firstEntered := make(chan struct{})
+	secondEntered := make(chan struct{})
+	var firstOnce, secondOnce sync.Once
+	gm := &gateManager{
+		fakeManager: fm,
+		onExec: func(_ string, ctx context.Context, command string) {
+			switch command {
+			case "cmd-1":
+				firstOnce.Do(func() { close(firstEntered) })
+				select {
+				case <-secondEntered:
+				case <-ctx.Done():
+				case <-time.After(5 * time.Second):
+				}
+			case "cmd-2":
+				secondOnce.Do(func() { close(secondEntered) })
+			}
+		},
+	}
+
+	rt := newTestRuntime(4, time.Minute, gm, &fakeSFTP{}, nil)
+	session := newMCPSession(t, rt)
+
+	connect := func(id string) string {
+		resp := session.send(`{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"connect_host","arguments":{"hostId":"h1"}}}`)
+		var res struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal([]byte(toolText(t, resultOf(t, resp))), &res); err != nil || res.SessionID == "" {
+			t.Fatalf("connect_host %s: %v", id, resp)
+		}
+		return res.SessionID
+	}
+	sid1 := connect("1")
+	sid2 := connect("2")
+
+	req1 := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"` + sid1 + `","command":"cmd-1"}}}` + "\n"
+	if _, err := io.WriteString(session.inW, req1); err != nil {
+		t.Fatalf("write req1: %v", err)
+	}
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run_command never reached Exec")
+	}
+
+	req2 := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"` + sid2 + `","command":"cmd-2"}}}` + "\n"
+	if _, err := io.WriteString(session.inW, req2); err != nil {
+		t.Fatalf("write req2: %v", err)
+	}
+
+	got := map[int]string{}
+	for i := 0; i < 2; i++ {
+		resp := session.readResponse()
+		idFloat, ok := resp["id"].(float64)
+		if !ok {
+			t.Fatalf("unexpected response id: %#v", resp)
+		}
+		got[int(idFloat)] = toolText(t, resultOf(t, resp))
+	}
+	if got[10] != "ok" || got[11] != "ok" {
+		t.Fatalf("concurrent responses = %#v, want id 10 and 11 both \"ok\"", got)
+	}
+	if err := session.close(); err != nil {
+		t.Fatalf("Serve after concurrent calls: %v", err)
+	}
+}
+
+func BenchmarkConcurrentToolsCalls(b *testing.B) {
+	rt := newTestRuntime(4, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	s := NewServer(rt, outW, io.Discard)
+
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background(), inR) }()
+
+	const batch = 8
+	var reqBuilder strings.Builder
+	for j := 1; j <= batch; j++ {
+		reqBuilder.WriteString(`{"jsonrpc":"2.0","id":` + string(rune('0'+j)) + `,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}` + "\n")
+	}
+	batchPayload := reqBuilder.String()
+	br := bufio.NewReader(outR)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := io.WriteString(inW, batchPayload); err != nil {
+			b.Fatalf("write batch: %v", err)
+		}
+		for j := 0; j < batch; j++ {
+			if _, err := br.ReadBytes('\n'); err != nil {
+				b.Fatalf("read response: %v", err)
+			}
+		}
+	}
+	b.StopTimer()
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		b.Fatalf("Serve: %v", err)
+	}
+	_ = outW.Close()
 }

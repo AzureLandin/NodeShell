@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/pkg/sftp"
@@ -32,9 +33,45 @@ import (
 	"nodeshell/internal/sshclient"
 )
 
-// EventTransferProgress is the Wails event name for transfer progress
-// (matches IPC.sftpTransferProgress in the frontend).
-const EventTransferProgress = "sftp:transferProgress"
+const (
+	// EventTransferProgress is the Wails event name for transfer progress
+	// (matches IPC.sftpTransferProgress in the frontend).
+	EventTransferProgress = "sftp:transferProgress"
+	// MaxDirectoryTransferFiles bounds recursive directory uploads/downloads.
+	MaxDirectoryTransferFiles = 2000
+	maxTreeDepth              = 64
+)
+
+// OpenFiler is an optional extension of sshclient.SFTPClient for opening a
+// remote file with explicit flags (used by append writes).
+type OpenFiler interface {
+	OpenFile(path string, f int) (io.WriteCloser, error)
+}
+
+// ReadRangeResult is the outcome of a paged remote text read.
+type ReadRangeResult struct {
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	Offset     int64  `json:"offset"`
+	End        int64  `json:"end"`
+	TotalSize  int64  `json:"totalSize"`
+	NextOffset *int64 `json:"nextOffset,omitempty"`
+	EOF        bool   `json:"eof"`
+}
+
+// WriteTextOptions configures WriteTextWithOptions.
+type WriteTextOptions struct {
+	Append bool
+	Mode   *os.FileMode
+}
+
+// TreeTransferResult summarizes an UploadPathTree or DownloadPathTree call.
+type TreeTransferResult struct {
+	FilesTransferred int
+	Skipped          int
+	IsDirectory      bool
+	TargetPath       string
+}
 
 // Entry is one directory listing row (matches SftpEntry in the adapter).
 type Entry struct {
@@ -442,14 +479,8 @@ func (s *Service) List(sessionID, remotePath string) ([]Entry, error) {
 		}
 		entries = append(entries, entryFromListing(resolved, fi))
 	}
-	for _, name := range symlinks {
-		full := JoinRemote(resolved, name)
-		fi, err := client.Stat(full) // follows the link
-		if err != nil {
-			entries = append(entries, Entry{Name: name, Path: full})
-			continue
-		}
-		entries = append(entries, entryFromListing(resolved, fi))
+	if len(symlinks) > 0 {
+		entries = append(entries, resolveSymlinkEntries(resolved, symlinks, client)...)
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].IsDirectory != entries[j].IsDirectory {
@@ -458,6 +489,49 @@ func (s *Service) List(sessionID, remotePath string) ([]Entry, error) {
 		return entries[i].Name < entries[j].Name
 	})
 	return entries, nil
+}
+
+const maxListStatConcurrency = 8
+
+// resolveSymlinkEntries stats symlinks with bounded concurrency while keeping
+// output order deterministic prior to sorting.
+func resolveSymlinkEntries(dir string, symlinks []string, client sshclient.SFTPClient) []Entry {
+	out := make([]Entry, len(symlinks))
+	if len(symlinks) == 1 {
+		out[0] = statSymlinkEntry(dir, symlinks[0], client)
+		return out
+	}
+	workers := maxListStatConcurrency
+	if len(symlinks) < workers {
+		workers = len(symlinks)
+	}
+	jobs := make(chan int, len(symlinks))
+	for i := range symlinks {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				out[idx] = statSymlinkEntry(dir, symlinks[idx], client)
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func statSymlinkEntry(dir, name string, client sshclient.SFTPClient) Entry {
+	full := JoinRemote(dir, name)
+	fi, err := client.Stat(full) // follows the link
+	if err != nil {
+		return Entry{Name: name, Path: full}
+	}
+	return entryFromListing(dir, fi)
 }
 
 // Cwd returns the session's current remote directory.
@@ -794,6 +868,10 @@ func (s *Service) streamUpload(ctx context.Context, plan *uploadPlan, onRead fun
 // target is untouched and the temp is removed by the caller's cleanup. Every
 // error passes through mapRemoteErr so no path text crosses the boundary.
 func (s *Service) commitUpload(ss *Session, client sshclient.SFTPClient, tmpName, target string) error {
+	return s.commitUploadWithMode(ss, client, tmpName, target, nil)
+}
+
+func (s *Service) commitUploadWithMode(ss *Session, client sshclient.SFTPClient, tmpName, target string, newFileMode *os.FileMode) error {
 	fi, err := client.Lstat(target)
 	switch {
 	case err == nil:
@@ -801,6 +879,11 @@ func (s *Service) commitUpload(ss *Session, client sshclient.SFTPClient, tmpName
 			return errf(apperror.Unknown, "Path is a directory")
 		}
 	case errors.Is(err, os.ErrNotExist):
+		if newFileMode != nil {
+			if err := client.Chmod(tmpName, unixModeToFileMode(*newFileMode)); err != nil {
+				return ss.mapErr(client, err)
+			}
+		}
 		if err := client.Rename(tmpName, target); err != nil {
 			return ss.mapErr(client, err)
 		}
@@ -882,6 +965,128 @@ func (s *Service) ReadText(sessionID, remotePath string, maxBytes int64) (string
 	return resolved, buf.String(), nil
 }
 
+// ReadTextRange reads up to length bytes from a remote text file starting at
+// offset, checking a binary heuristic over the returned slice.
+func (s *Service) ReadTextRange(sessionID, remotePath string, offset, length int64) (ReadRangeResult, error) {
+	if offset < 0 {
+		return ReadRangeResult{}, errf(apperror.Unknown, "Offset must be non-negative")
+	}
+	if length <= 0 || length == math.MaxInt64 {
+		return ReadRangeResult{}, errf(apperror.Unknown, "Length is invalid")
+	}
+	ss, client, cwd, err := s.ensureSession(sessionID)
+	if err != nil {
+		return ReadRangeResult{}, err
+	}
+	resolved, err := client.RealPath(JoinRemote(cwd, remotePath))
+	if err != nil {
+		return ReadRangeResult{}, ss.mapErr(client, err)
+	}
+	fi, err := client.Stat(resolved)
+	if err != nil {
+		return ReadRangeResult{}, ss.mapErr(client, err)
+	}
+	if isDir(fi) {
+		return ReadRangeResult{}, errf(apperror.Unknown, "Path is a directory")
+	}
+	totalSize := fi.Size()
+	if totalSize < 0 {
+		totalSize = 0
+	}
+	start := offset
+	if start > totalSize {
+		start = totalSize
+	}
+	file, err := client.Open(resolved)
+	if err != nil {
+		return ReadRangeResult{}, ss.mapErr(client, err)
+	}
+	defer file.Close()
+
+	var reader io.Reader = file
+	if start > 0 {
+		switch r := file.(type) {
+		case io.ReadSeeker:
+			if _, err := r.Seek(start, io.SeekStart); err != nil {
+				return ReadRangeResult{}, ss.mapErr(client, err)
+			}
+		case io.ReaderAt:
+			reader = io.NewSectionReader(r, start, length)
+		default:
+			if _, err := io.CopyN(io.Discard, file, start); err != nil && !errors.Is(err, io.EOF) {
+				return ReadRangeResult{}, ss.mapErr(client, err)
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	n, err := io.CopyN(&buf, reader, length)
+	hitEOF := errors.Is(err, io.EOF)
+	if err != nil && !hitEOF {
+		return ReadRangeResult{}, ss.mapErr(client, err)
+	}
+	data := buf.Bytes()
+	end := start + n
+	eof := hitEOF || end >= totalSize
+	if looksBinary(data, start > 0, !eof) {
+		return ReadRangeResult{}, errf(apperror.Unknown, "File appears to be binary; use sftp_download instead")
+	}
+	res := ReadRangeResult{
+		Path:      resolved,
+		Content:   string(data),
+		Offset:    start,
+		End:       end,
+		TotalSize: totalSize,
+		EOF:       eof,
+	}
+	if !eof {
+		next := end
+		res.NextOffset = &next
+	}
+	return res, nil
+}
+
+// looksBinary reports whether buf appears to hold binary data rather than text.
+func looksBinary(buf []byte, trimLeading, trimTrailing bool) bool {
+	if len(buf) == 0 {
+		return false
+	}
+	if bytes.IndexByte(buf, 0) >= 0 {
+		return true
+	}
+	var invalidFlags []bool
+	for i := 0; i < len(buf); {
+		r, size := utf8.DecodeRune(buf[i:])
+		invalidFlags = append(invalidFlags, r == utf8.RuneError && size == 1)
+		i += size
+	}
+	start := 0
+	if trimLeading {
+		for start < len(invalidFlags) && start < 3 && invalidFlags[start] {
+			start++
+		}
+	}
+	end := len(invalidFlags)
+	if trimTrailing {
+		trimmed := 0
+		for end > start && trimmed < 3 && invalidFlags[end-1] {
+			end--
+			trimmed++
+		}
+	}
+	remaining := invalidFlags[start:end]
+	if len(remaining) == 0 {
+		return false
+	}
+	invalidCount := 0
+	for _, inv := range remaining {
+		if inv {
+			invalidCount++
+		}
+	}
+	return float64(invalidCount)/float64(len(remaining)) > 0.05
+}
+
 // WriteText writes UTF-8 text to a remote file, replacing any existing
 // target, and returns the resolved remote path of the written target (the
 // MCP sftp_write tool echoes it). The content is rejected up front when its
@@ -892,11 +1097,20 @@ func (s *Service) ReadText(sessionID, remotePath string, maxBytes int64) (string
 // server's umask-constrained default mode, and on any failure the previous
 // target survives and the temp is removed. maxBytes <= 0 is refused outright.
 func (s *Service) WriteText(sessionID, remotePath, content string, maxBytes int64) (string, error) {
+	return s.WriteTextWithOptions(sessionID, remotePath, content, maxBytes, WriteTextOptions{})
+}
+
+// WriteTextWithOptions writes UTF-8 text to a remote file with optional append
+// and newly-created file mode semantics.
+func (s *Service) WriteTextWithOptions(sessionID, remotePath, content string, maxBytes int64, opts WriteTextOptions) (string, error) {
 	if maxBytes <= 0 {
 		return "", errf(apperror.Unknown, "Text size limit is invalid")
 	}
 	if int64(len(content)) > maxBytes {
 		return "", errf(apperror.Unknown, "Content is too large")
+	}
+	if opts.Mode != nil && *opts.Mode > 0o7777 {
+		return "", errf(apperror.Unknown, "File mode is out of range")
 	}
 	ss, client, cwd, err := s.ensureSession(sessionID)
 	if err != nil {
@@ -906,17 +1120,100 @@ func (s *Service) WriteText(sessionID, remotePath, content string, maxBytes int6
 	if err != nil {
 		return "", err
 	}
+	data := []byte(content)
+	if opts.Append {
+		if err := s.appendRemoteFile(ss, client, target, data, opts.Mode); err != nil {
+			return "", err
+		}
+		return target, nil
+	}
 	tmpName := path.Join(path.Dir(target), ".nodeshell-write-"+s.uuid())
-	if err := s.writeTempAndCommit(ss, client, tmpName, target, []byte(content)); err != nil {
+	if err := s.writeTempAndCommit(ss, client, tmpName, target, data, opts.Mode); err != nil {
 		return "", err
 	}
 	return target, nil
 }
 
+func (s *Service) appendRemoteFile(ss *Session, client sshclient.SFTPClient, target string, data []byte, newFileMode *os.FileMode) error {
+	fi, err := client.Stat(target)
+	existed := false
+	switch {
+	case err == nil:
+		if isDir(fi) {
+			return errf(apperror.Unknown, "Path is a directory")
+		}
+		existed = true
+	case errors.Is(err, os.ErrNotExist):
+		existed = false
+	default:
+		return ss.mapErr(client, err)
+	}
+	of, ok := client.(OpenFiler)
+	if !ok {
+		return errf(apperror.Unknown, "Append is unsupported by this SFTP client")
+	}
+	remote, err := of.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_APPEND)
+	if err != nil {
+		return ss.mapErr(client, err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = remote.Close()
+		}
+	}()
+	if seeker, ok := remote.(io.Seeker); ok {
+		if _, err := seeker.Seek(0, io.SeekEnd); err != nil {
+			return ss.mapErr(client, err)
+		}
+	}
+	if err := writeAll(remote, data); err != nil {
+		return ss.mapErr(client, err)
+	}
+	closed = true
+	if err := remote.Close(); err != nil {
+		return ss.mapErr(client, err)
+	}
+	if !existed && newFileMode != nil {
+		if err := client.Chmod(target, unixModeToFileMode(*newFileMode)); err != nil {
+			return ss.mapErr(client, err)
+		}
+	}
+	return nil
+}
+
+func writeAll(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func unixModeToFileMode(m os.FileMode) os.FileMode {
+	mode := m & 0o777
+	if m&0o4000 != 0 {
+		mode |= os.ModeSetuid
+	}
+	if m&0o2000 != 0 {
+		mode |= os.ModeSetgid
+	}
+	if m&0o1000 != 0 {
+		mode |= os.ModeSticky
+	}
+	return mode
+}
+
 // writeTempAndCommit creates a remote temp, writes data, closes it and commits
-// it over target via commitUpload; any failure removes the temp so a partial
-// write never replaces the complete target.
-func (s *Service) writeTempAndCommit(ss *Session, client sshclient.SFTPClient, tmpName, target string, data []byte) error {
+// it over target via commitUploadWithMode; any failure removes the temp so a
+// partial write never replaces the complete target.
+func (s *Service) writeTempAndCommit(ss *Session, client sshclient.SFTPClient, tmpName, target string, data []byte, newFileMode *os.FileMode) error {
 	remote, err := client.Create(tmpName)
 	if err != nil {
 		return ss.mapErr(client, err)
@@ -928,17 +1225,13 @@ func (s *Service) writeTempAndCommit(ss *Session, client sshclient.SFTPClient, t
 			_ = client.Remove(tmpName)
 		}
 	}()
-	n, err := remote.Write(data)
-	if err != nil {
+	if err := writeAll(remote, data); err != nil {
 		return ss.mapErr(client, err)
-	}
-	if n != len(data) {
-		return errf(apperror.Unknown, "Failed to write the remote file")
 	}
 	if err := remote.Close(); err != nil {
 		return ss.mapErr(client, err)
 	}
-	if err := s.commitUpload(ss, client, tmpName, target); err != nil {
+	if err := s.commitUploadWithMode(ss, client, tmpName, target, newFileMode); err != nil {
 		return err
 	}
 	cleanup = false
@@ -1274,6 +1567,401 @@ func (s *Service) DownloadWithContext(
 	}
 	onRead, onFinalizing := newThrottledProgress(plan.total, onProgress)
 	return s.executeDownload(ctx, plan, onRead, onFinalizing)
+}
+
+type localUploadItem struct {
+	relParts  []string
+	localPath string
+	size      int64
+}
+
+type localUploadTree struct {
+	dirs    [][]string
+	files   []localUploadItem
+	skipped int
+}
+
+// UploadPathTree uploads a home-bound local regular file or directory tree
+// (max 2000 files, symlinks skipped) to remoteTarget (or session cwd +
+// basename when remoteTarget is empty).
+func (s *Service) UploadPathTree(ctx context.Context, sessionID, localPath, remoteTarget string) (TreeTransferResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return TreeTransferResult{}, err
+	}
+	safe, err := localpathguard.ResolveExisting(localPath, s.home)
+	if err != nil {
+		return TreeTransferResult{}, err
+	}
+	info, err := os.Stat(safe)
+	if err != nil {
+		return TreeTransferResult{}, errf(apperror.Unknown, "Failed to inspect the local path")
+	}
+	if info.Mode().IsRegular() {
+		plan, err := s.prepareUpload(ctx, sessionID, "", remoteTarget, localPath, remoteTarget == "")
+		if err != nil {
+			return TreeTransferResult{}, err
+		}
+		if err := s.executeUpload(ctx, plan, nil, nil); err != nil {
+			return TreeTransferResult{}, err
+		}
+		return TreeTransferResult{
+			FilesTransferred: 1,
+			IsDirectory:      false,
+			TargetPath:       plan.target,
+		}, nil
+	}
+	if !info.IsDir() {
+		return TreeTransferResult{}, errf(apperror.Unknown, "Upload source is not a regular file or directory")
+	}
+
+	tree, err := s.collectLocalUploadTree(ctx, safe)
+	if err != nil {
+		return TreeTransferResult{}, err
+	}
+	ss, client, cwd, err := s.ensureSession(sessionID)
+	if err != nil {
+		return TreeTransferResult{}, err
+	}
+	targetName := remoteTarget
+	if targetName == "" {
+		targetName = filepath.Base(safe)
+	}
+	if targetName == "" || targetName == "/" {
+		return TreeTransferResult{}, errf(apperror.Unknown, "Upload name is invalid")
+	}
+	joinedRoot := JoinRemote(cwd, targetName)
+	if err := ensureRemoteDir(ss, client, joinedRoot); err != nil {
+		return TreeTransferResult{}, err
+	}
+	remoteRoot, err := client.RealPath(joinedRoot)
+	if err != nil {
+		return TreeTransferResult{}, ss.mapErr(client, err)
+	}
+	for _, dirParts := range tree.dirs {
+		if err := ctx.Err(); err != nil {
+			return TreeTransferResult{}, err
+		}
+		remoteSub := joinRemoteParts(remoteRoot, dirParts)
+		if err := ensureRemoteDir(ss, client, remoteSub); err != nil {
+			return TreeTransferResult{}, err
+		}
+	}
+	for _, item := range tree.files {
+		if err := ctx.Err(); err != nil {
+			return TreeTransferResult{}, err
+		}
+		target := joinRemoteParts(remoteRoot, item.relParts)
+		localFile, err := os.Open(item.localPath)
+		if err != nil {
+			return TreeTransferResult{}, errf(apperror.Unknown, "Failed to open the local file")
+		}
+		plan := &uploadPlan{
+			ss:      ss,
+			client:  client,
+			local:   localFile,
+			name:    path.Base(target),
+			target:  target,
+			tmpName: path.Join(path.Dir(target), ".nodeshell-upload-"+s.uuid()),
+			total:   item.size,
+		}
+		if err := s.executeUpload(ctx, plan, nil, nil); err != nil {
+			return TreeTransferResult{}, err
+		}
+	}
+	return TreeTransferResult{
+		FilesTransferred: len(tree.files),
+		Skipped:          tree.skipped,
+		IsDirectory:      true,
+		TargetPath:       remoteRoot,
+	}, nil
+}
+
+func (s *Service) collectLocalUploadTree(ctx context.Context, rootSafe string) (*localUploadTree, error) {
+	tree := &localUploadTree{}
+	if err := s.walkLocalUploadDir(ctx, rootSafe, nil, 0, tree); err != nil {
+		return nil, err
+	}
+	return tree, nil
+}
+
+func (s *Service) walkLocalUploadDir(ctx context.Context, dirSafe string, relParts []string, depth int, tree *localUploadTree) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > maxTreeDepth {
+		return errf(apperror.Unknown, "Local directory tree is too deep")
+	}
+	if _, err := localpathguard.ResolveExisting(dirSafe, s.home); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dirSafe)
+	if err != nil {
+		return errf(apperror.Unknown, "Failed to read the local directory")
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		childPath := filepath.Join(dirSafe, name)
+		linfo, err := os.Lstat(childPath)
+		if err != nil {
+			return errf(apperror.Unknown, "Failed to inspect the local path")
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			tree.skipped++
+			continue
+		}
+		safeChild, err := localpathguard.ResolveExisting(childPath, s.home)
+		if err != nil {
+			return err
+		}
+		nextParts := append(append([]string(nil), relParts...), name)
+		if linfo.IsDir() {
+			tree.dirs = append(tree.dirs, nextParts)
+			if err := s.walkLocalUploadDir(ctx, safeChild, nextParts, depth+1, tree); err != nil {
+				return err
+			}
+			continue
+		}
+		if !linfo.Mode().IsRegular() {
+			tree.skipped++
+			continue
+		}
+		if len(tree.files)+1 > MaxDirectoryTransferFiles {
+			return errf(apperror.Unknown, "Directory exceeds maximum transfer limit of %d files", MaxDirectoryTransferFiles)
+		}
+		tree.files = append(tree.files, localUploadItem{
+			relParts:  nextParts,
+			localPath: safeChild,
+			size:      linfo.Size(),
+		})
+	}
+	return nil
+}
+
+func joinRemoteParts(root string, parts []string) string {
+	cur := root
+	for _, p := range parts {
+		cur = JoinRemote(cur, p)
+	}
+	return cur
+}
+
+func ensureRemoteDir(ss *Session, client sshclient.SFTPClient, remoteDir string) error {
+	fi, err := client.Stat(remoteDir)
+	if err == nil {
+		if !isDir(fi) {
+			return errf(apperror.Unknown, "Remote path is not a directory")
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return ss.mapErr(client, err)
+	}
+	parent := path.Dir(remoteDir)
+	if parent != remoteDir && parent != "/" && parent != "." {
+		if err := ensureRemoteDir(ss, client, parent); err != nil {
+			return err
+		}
+	}
+	if err := client.Mkdir(remoteDir); err != nil {
+		if fi2, err2 := client.Stat(remoteDir); err2 == nil && isDir(fi2) {
+			return nil
+		}
+		return ss.mapErr(client, err)
+	}
+	return nil
+}
+
+type remoteDownloadItem struct {
+	relParts   []string
+	remotePath string
+	size       int64
+}
+
+type remoteDownloadTree struct {
+	dirs    [][]string
+	files   []remoteDownloadItem
+	skipped int
+}
+
+// DownloadPathTree downloads a remote regular file or directory tree (max 2000
+// files, symlinks skipped) to a home-bound localPath.
+func (s *Service) DownloadPathTree(ctx context.Context, sessionID, remotePath, localPath string) (TreeTransferResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return TreeTransferResult{}, err
+	}
+	ss, client, cwd, err := s.ensureSession(sessionID)
+	if err != nil {
+		return TreeTransferResult{}, err
+	}
+	remote := JoinRemote(cwd, remotePath)
+	resolvedRemote, err := client.RealPath(remote)
+	if err != nil {
+		return TreeTransferResult{}, ss.mapErr(client, err)
+	}
+	fi, err := client.Stat(resolvedRemote)
+	if err != nil {
+		return TreeTransferResult{}, ss.mapErr(client, err)
+	}
+	if !isDir(fi) {
+		plan, err := s.prepareDownload(ctx, sessionID, remotePath, localPath)
+		if err != nil {
+			return TreeTransferResult{}, err
+		}
+		if err := s.executeDownload(ctx, plan, nil, nil); err != nil {
+			return TreeTransferResult{}, err
+		}
+		return TreeTransferResult{
+			FilesTransferred: 1,
+			IsDirectory:      false,
+			TargetPath:       plan.safeTarget,
+		}, nil
+	}
+
+	safeRoot, err := localpathguard.ResolveTarget(localPath, s.home)
+	if err != nil {
+		return TreeTransferResult{}, err
+	}
+	if stat, err := os.Stat(safeRoot); err == nil && !stat.IsDir() {
+		return TreeTransferResult{}, errf(apperror.Unknown, "Target is not a directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return TreeTransferResult{}, errf(apperror.Unknown, "Failed to inspect the local target")
+	}
+
+	tree, err := s.collectRemoteDownloadTree(ctx, ss, client, resolvedRemote)
+	if err != nil {
+		return TreeTransferResult{}, err
+	}
+	if err := os.MkdirAll(safeRoot, 0o755); err != nil {
+		return TreeTransferResult{}, errf(apperror.Unknown, "Failed to create the local directory")
+	}
+	for _, dirParts := range tree.dirs {
+		if err := ctx.Err(); err != nil {
+			return TreeTransferResult{}, err
+		}
+		localSub := filepath.Join(append([]string{safeRoot}, dirParts...)...)
+		safeSub, err := localpathguard.ResolveTarget(localSub, s.home)
+		if err != nil {
+			return TreeTransferResult{}, err
+		}
+		if stat, err := os.Stat(safeSub); err == nil && !stat.IsDir() {
+			return TreeTransferResult{}, errf(apperror.Unknown, "Target is not a directory")
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return TreeTransferResult{}, errf(apperror.Unknown, "Failed to inspect the local target")
+		}
+		if err := os.MkdirAll(safeSub, 0o755); err != nil {
+			return TreeTransferResult{}, errf(apperror.Unknown, "Failed to create the local directory")
+		}
+	}
+	for _, item := range tree.files {
+		if err := ctx.Err(); err != nil {
+			return TreeTransferResult{}, err
+		}
+		localFile := filepath.Join(append([]string{safeRoot}, item.relParts...)...)
+		safeTarget, err := localpathguard.ResolveTarget(localFile, s.home)
+		if err != nil {
+			return TreeTransferResult{}, err
+		}
+		var existingPerm *os.FileMode
+		if stat, err := os.Stat(safeTarget); err == nil {
+			if stat.IsDir() {
+				return TreeTransferResult{}, errf(apperror.Unknown, "Target is a directory")
+			}
+			perm := stat.Mode().Perm()
+			existingPerm = &perm
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return TreeTransferResult{}, errf(apperror.Unknown, "Failed to inspect the local target")
+		}
+		remoteFile, err := client.Open(item.remotePath)
+		if err != nil {
+			return TreeTransferResult{}, ss.mapErr(client, err)
+		}
+		plan := &downloadPlan{
+			ss:           ss,
+			client:       client,
+			remoteFile:   remoteFile,
+			name:         path.Base(item.remotePath),
+			safeTarget:   safeTarget,
+			existingPerm: existingPerm,
+			total:        item.size,
+		}
+		if err := s.executeDownload(ctx, plan, nil, nil); err != nil {
+			return TreeTransferResult{}, err
+		}
+	}
+	return TreeTransferResult{
+		FilesTransferred: len(tree.files),
+		Skipped:          tree.skipped,
+		IsDirectory:      true,
+		TargetPath:       safeRoot,
+	}, nil
+}
+
+func (s *Service) collectRemoteDownloadTree(ctx context.Context, ss *Session, client sshclient.SFTPClient, remoteRoot string) (*remoteDownloadTree, error) {
+	tree := &remoteDownloadTree{}
+	if err := s.walkRemoteDownloadDir(ctx, ss, client, remoteRoot, nil, 0, tree); err != nil {
+		return nil, err
+	}
+	return tree, nil
+}
+
+func (s *Service) walkRemoteDownloadDir(ctx context.Context, ss *Session, client sshclient.SFTPClient, remoteDir string, relParts []string, depth int, tree *remoteDownloadTree) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > maxTreeDepth {
+		return errf(apperror.Unknown, "Remote directory tree is too deep")
+	}
+	listed, err := client.ReadDir(remoteDir)
+	if err != nil {
+		return ss.mapErr(client, err)
+	}
+	for _, entry := range listed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		if name == "." || name == ".." {
+			continue
+		}
+		if name == "" || strings.ContainsAny(name, "/\\\x00") {
+			return errf(apperror.Unknown, "Remote entry name is invalid")
+		}
+		if isLink(entry) {
+			tree.skipped++
+			continue
+		}
+		nextParts := append(append([]string(nil), relParts...), name)
+		childRemote := JoinRemote(remoteDir, name)
+		if isDir(entry) {
+			tree.dirs = append(tree.dirs, nextParts)
+			if err := s.walkRemoteDownloadDir(ctx, ss, client, childRemote, nextParts, depth+1, tree); err != nil {
+				return err
+			}
+			continue
+		}
+		if !entry.Mode().IsRegular() {
+			tree.skipped++
+			continue
+		}
+		if len(tree.files)+1 > MaxDirectoryTransferFiles {
+			return errf(apperror.Unknown, "Directory exceeds maximum transfer limit of %d files", MaxDirectoryTransferFiles)
+		}
+		tree.files = append(tree.files, remoteDownloadItem{
+			relParts:   nextParts,
+			remotePath: childRemote,
+			size:       entry.Size(),
+		})
+	}
+	return nil
 }
 
 // resolveMutable resolves a remote path that may not exist yet (mkdir,

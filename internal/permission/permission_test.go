@@ -15,6 +15,8 @@ func TestSensitive(t *testing.T) {
 	want := map[string]bool{
 		"bash": true, "sftp_write": true, "run_command": true,
 		"sftp_upload": true, "sftp_download": true,
+		"job_start": true, "job_kill": true,
+		"job_status": false, "job_list": false,
 		"sftp_list": false, "sftp_read": false, "list_hosts": false,
 		"list_sessions": false, "connect_host": false, "disconnect_session": false,
 	}

@@ -4,8 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -270,49 +270,26 @@ func TestMcpFileSizeCaps(t *testing.T) {
 	}
 }
 
-// TestMcpRemoteCloseRemovesSession: when the server closes the shell after
-// connect, the closed event removes the metadata so list_sessions updates
-// without an explicit disconnect.
+// TestMcpRemoteCloseRemovesSession: when the server closes the headless SSH
+// connection after connect, the closed event removes the metadata so
+// list_sessions updates without an explicit disconnect.
 func TestMcpRemoteCloseRemovesSession(t *testing.T) {
 	srv := sshtest.New(t)
 	srv.SetPasswordOK(func(user, pass string) bool { return true })
-	shellSeen := make(chan struct{})
-	allowClose := make(chan struct{})
-	var shellOnce sync.Once
-	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
-		go func() {
-			for req := range reqs {
-				switch req.Type {
-				case "pty-req", "shell", "exec":
-					_ = req.Reply(true, nil)
-					if req.Type == "shell" {
-						shellOnce.Do(func() { close(shellSeen) })
-					}
-				default:
-					_ = req.Reply(false, nil)
-				}
-			}
-		}()
-		<-shellSeen
-		<-allowClose
-		_ = ch.Close() // remote close after the shell is up
-	})
+	srv.SetOnExec(sshtest.EchoExec)
 
 	home := t.TempDir()
 	rt, _, _, _, created := newIntegrationRuntimeWithServer(t, srv, home)
 	t.Cleanup(rt.DisposeAll)
 
 	conn := callString(t, rt, "connect_host", map[string]any{"hostId": created.Id, "password": "secret"}).(ConnectResult)
-	select {
-	case <-shellSeen:
-	case <-time.After(3 * time.Second):
-		t.Fatal("shell request was not seen")
+	if opened := srv.TotalSessionsOpened(); opened != 0 {
+		t.Fatalf("ConnectHost opened %d session channels, want 0 (headless mode)", opened)
 	}
 	if len(rt.ListSessions()) != 1 {
-		close(allowClose)
 		t.Fatalf("ListSessions right after connect = %+v", rt.ListSessions())
 	}
-	close(allowClose)
+	srv.CloseConnections()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if len(rt.ListSessions()) == 0 {
@@ -347,4 +324,175 @@ func TestMcpDisposeAllEndsSessions(t *testing.T) {
 	}
 	_, err := rt.Call(context.Background(), "run_command", map[string]any{"sessionId": sid, "command": "ls"})
 	assertErrorCode(t, err, apperror.SessionNotFound)
+}
+
+func TestMcpPhase2RunCommandDetailed(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	var gotCmd string
+	srv.SetOnExec(func(ch ssh.Channel, reqs <-chan *ssh.Request, command string) {
+		gotCmd = command
+		switch {
+		case strings.Contains(command, "fail-with-output"):
+			sshtest.ExitExec("partial out", "err detail", 2)(ch, reqs, command)
+		case strings.Contains(command, "fail-empty"):
+			sshtest.ExitExec("", "", 1)(ch, reqs, command)
+		case strings.Contains(command, "big-output"):
+			sshtest.ExitExec("1234567890", "", 0)(ch, reqs, command)
+		default:
+			sshtest.EchoExec(ch, reqs, command)
+		}
+	})
+
+	rt, _, _, _, created := newIntegrationRuntimeWithServer(t, srv, t.TempDir())
+	t.Cleanup(rt.DisposeAll)
+	sid := callString(t, rt, "connect_host", map[string]any{"hostId": created.Id, "password": "secret"}).(ConnectResult).SessionID
+
+	// directory wraps command with POSIX single-quote escaping.
+	out := callString(t, rt, "run_command", map[string]any{
+		"sessionId": sid, "command": "pwd", "directory": "/var/my dir",
+	}).(string)
+	wantCmd := "cd -- '/var/my dir' && pwd"
+	if gotCmd != wantCmd || out != wantCmd {
+		t.Fatalf("gotCmd=%q out=%q, want %q", gotCmd, out, wantCmd)
+	}
+
+	// Non-zero exit preserves stdout + stderr + [exit code] N.
+	out = callString(t, rt, "run_command", map[string]any{
+		"sessionId": sid, "command": "fail-with-output",
+	}).(string)
+	if out != "partial out\n[stderr]\nerr detail\n[exit code] 2" {
+		t.Fatalf("non-zero output = %q", out)
+	}
+
+	// Non-zero exit with empty streams returns [exit code] N.
+	out = callString(t, rt, "run_command", map[string]any{
+		"sessionId": sid, "command": "fail-empty",
+	}).(string)
+	if out != "[exit code] 1" {
+		t.Fatalf("empty non-zero output = %q", out)
+	}
+
+	// maxOutputBytes truncation returns coded Unknown error with [truncated] tag.
+	_, err := rt.Call(context.Background(), "run_command", map[string]any{
+		"sessionId": sid, "command": "big-output", "maxOutputBytes": float64(5),
+	})
+	assertErrorCode(t, err, apperror.Unknown)
+	if !strings.Contains(err.Error(), "[truncated] Output exceeded maxOutputBytes=5") {
+		t.Fatalf("truncated err = %v", err)
+	}
+}
+
+func TestMcpPhase2SftpReadPagedWriteAppendAndTrees(t *testing.T) {
+	srvRoot := t.TempDir()
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	srv.EnableSFTP(srvRoot, false)
+
+	home := t.TempDir()
+	rt, _, _, _, created := newIntegrationRuntimeWithServer(t, srv, home)
+	t.Cleanup(rt.DisposeAll)
+	sid := callString(t, rt, "connect_host", map[string]any{"hostId": created.Id, "password": "secret"}).(ConnectResult).SessionID
+
+	// Create a >512KiB file directly on remote root: unpaged read fails, paged read succeeds.
+	bigContent := strings.Repeat("0123456789abcdef", 40*1024) // 640 KiB
+	if err := os.WriteFile(filepath.Join(srvRoot, "large.txt"), []byte(bigContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Call(context.Background(), "sftp_read", map[string]any{
+		"sessionId": sid, "path": "large.txt",
+	}); err == nil {
+		t.Fatal("unpaged sftp_read on >512KiB file must still fail")
+	}
+
+	var reassembled strings.Builder
+	var offset int64
+	for {
+		rd := callString(t, rt, "sftp_read", map[string]any{
+			"sessionId": sid, "path": "large.txt", "offset": offset, "length": int64(262144),
+		}).(SftpReadResult)
+		reassembled.WriteString(rd.Content)
+		if rd.EOF != nil && *rd.EOF {
+			if rd.NextOffset != nil {
+				t.Fatalf("EOF result must omit NextOffset, got %v", *rd.NextOffset)
+			}
+			break
+		}
+		if rd.NextOffset == nil {
+			t.Fatal("non-EOF paged read must return NextOffset")
+		}
+		offset = *rd.NextOffset
+	}
+	if reassembled.String() != bigContent {
+		t.Fatalf("paged reassembled len = %d, want %d", reassembled.Len(), len(bigContent))
+	}
+
+	// Binary file rejected by paged sftp_read.
+	if err := os.WriteFile(filepath.Join(srvRoot, "bin.dat"), []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Call(context.Background(), "sftp_read", map[string]any{
+		"sessionId": sid, "path": "bin.dat", "offset": float64(0),
+	}); err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("binary paged read err = %v", err)
+	}
+
+	// sftp_write with mode and append.
+	callString(t, rt, "sftp_write", map[string]any{
+		"sessionId": sid, "path": "run.sh", "content": "#!/bin/sh\n", "mode": float64(0o755),
+	})
+	callString(t, rt, "sftp_write", map[string]any{
+		"sessionId": sid, "path": "run.sh", "content": "echo ok\n", "append": true,
+	})
+	gotScript, err := os.ReadFile(filepath.Join(srvRoot, "run.sh"))
+	if err != nil || string(gotScript) != "#!/bin/sh\necho ok\n" {
+		t.Fatalf("appended script = %q (err=%v)", gotScript, err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(filepath.Join(srvRoot, "run.sh"))
+		if err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("script mode = %v (err=%v), want 0755", fi.Mode().Perm(), err)
+		}
+	}
+
+	// sftp_upload with remotePath override for single file.
+	single := filepath.Join(home, "one.txt")
+	if err := os.WriteFile(single, []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upSingle := callString(t, rt, "sftp_upload", map[string]any{
+		"sessionId": sid, "localPath": single, "remoteName": "ignored.txt", "remotePath": "custom.txt",
+	}).(SftpUploadResult)
+	if !upSingle.OK || !strings.HasSuffix(upSingle.RemotePath, "/custom.txt") || upSingle.RemoteName != nil {
+		t.Fatalf("upSingle = %+v", upSingle)
+	}
+	if got, err := os.ReadFile(filepath.Join(srvRoot, "custom.txt")); err != nil || string(got) != "one" {
+		t.Fatalf("remote custom.txt = %q (err=%v)", got, err)
+	}
+
+	// Recursive directory upload and download.
+	localTree := filepath.Join(home, "proj")
+	if err := os.MkdirAll(filepath.Join(localTree, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localTree, "nested", "item.txt"), []byte("item"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upTree := callString(t, rt, "sftp_upload", map[string]any{
+		"sessionId": sid, "localPath": localTree, "remotePath": "remote-proj",
+	}).(SftpUploadResult)
+	if upTree.IsDirectory == nil || !*upTree.IsDirectory || upTree.FilesTransferred == nil || *upTree.FilesTransferred != 1 {
+		t.Fatalf("upTree = %+v", upTree)
+	}
+
+	dlTree := filepath.Join(home, "dl-proj")
+	dlRes := callString(t, rt, "sftp_download", map[string]any{
+		"sessionId": sid, "remotePath": "remote-proj", "localPath": dlTree,
+	}).(SftpDownloadResult)
+	if dlRes.IsDirectory == nil || !*dlRes.IsDirectory || dlRes.FilesTransferred == nil || *dlRes.FilesTransferred != 1 {
+		t.Fatalf("dlRes = %+v", dlRes)
+	}
+	if got, err := os.ReadFile(filepath.Join(dlTree, "nested", "item.txt")); err != nil || string(got) != "item" {
+		t.Fatalf("downloaded nested/item.txt = %q (err=%v)", got, err)
+	}
 }

@@ -134,6 +134,13 @@ type ExecProvider interface {
 	Exec(ctx context.Context, command string, timeout time.Duration) (string, error)
 }
 
+// DetailedExecProvider is implemented by Conns that can run a non-interactive
+// remote command and return structured stdout, stderr, exit code, and
+// truncation state (*sshclient.Session does).
+type DetailedExecProvider interface {
+	ExecDetailed(ctx context.Context, command string, opts sshclient.ExecOptions) (sshclient.ExecResult, error)
+}
+
 // DialProvider is implemented by Conns that can open a TCP connection through
 // the SSH session (*sshclient.Session does, via direct-tcpip). Terminal-path
 // fakes never need to know about port forwarding.
@@ -150,13 +157,13 @@ func (f ConnectorFunc) Connect(ctx context.Context, opts sshclient.Options) (Con
 
 // Manager tracks every interactive session and every in-flight connect.
 type Manager struct {
-	hosts    Hosts
-	hostKeys sshclient.HostKeys
-	creds    Credentials
-	readKey  credentials.PrivateKeyReader
-	connect  Connector
-	sink     EventSink
-	uuid     func() string
+	hosts     Hosts
+	hostKeys  sshclient.HostKeys
+	creds     Credentials
+	readKey   credentials.PrivateKeyReader
+	connector Connector
+	sink      EventSink
+	uuid      func() string
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -194,15 +201,15 @@ func New(d Deps) *Manager {
 		d.Sink = nopSink{}
 	}
 	return &Manager{
-		hosts:    d.Hosts,
-		hostKeys: d.HostKeys,
-		creds:    d.Creds,
-		readKey:  d.ReadKey,
-		connect:  d.Connector,
-		sink:     d.Sink,
-		uuid:     d.UUID,
-		sessions: map[string]*Session{},
-		inflight: map[string]context.CancelFunc{},
+		hosts:     d.Hosts,
+		hostKeys:  d.HostKeys,
+		creds:     d.Creds,
+		readKey:   d.ReadKey,
+		connector: d.Connector,
+		sink:      d.Sink,
+		uuid:      d.UUID,
+		sessions:  map[string]*Session{},
+		inflight:  map[string]context.CancelFunc{},
 	}
 }
 
@@ -211,6 +218,16 @@ func New(d Deps) *Manager {
 // in-flight so CancelConnect can abort it; a session that has already
 // completed is never affected.
 func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOptions) (ConnectResult, error) {
+	return m.connect(ctx, hostID, opts, false)
+}
+
+// ConnectHeadless establishes a headless SSH session without opening an
+// interactive PTY or shell, suitable for non-interactive exec and SFTP.
+func (m *Manager) ConnectHeadless(ctx context.Context, hostID string, opts ConnectOptions) (ConnectResult, error) {
+	return m.connect(ctx, hostID, opts, true)
+}
+
+func (m *Manager) connect(ctx context.Context, hostID string, opts ConnectOptions, noShell bool) (ConnectResult, error) {
 	host, ok, err := m.hostsByID(hostID)
 	if err != nil {
 		return ConnectResult{}, err
@@ -228,6 +245,7 @@ func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOption
 		PrivateKeyPath: host.PrivateKeyPath,
 		AcceptHostKey:  opts.AcceptHostKey,
 		HostKeys:       m.hostKeys,
+		NoShell:        noShell,
 	}
 	// Credentials: only an actual keyring hit is used; the persisted
 	// credentialsSaved flag is ignored (a stale flag must never decide the
@@ -264,7 +282,7 @@ func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOption
 		m.mu.Unlock()
 	}()
 
-	conn, err := m.connect.Connect(ctx, sshOpts)
+	conn, err := m.connector.Connect(ctx, sshOpts)
 	if err != nil {
 		return ConnectResult{}, err
 	}
@@ -288,9 +306,12 @@ func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOption
 		hostID:  hostID,
 		conn:    conn,
 	}
-	sess.batcher = newSessionBatcher(func(data []byte) {
-		m.sink.Emit(EventSessionData, DataEvent{SessionID: sess.ID, Data: string(data)})
-	})
+	headless := noShell || (conn.Stdout() == nil && conn.Stderr() == nil)
+	if !headless {
+		sess.batcher = newSessionBatcher(func(data []byte) {
+			m.sink.Emit(EventSessionData, DataEvent{SessionID: sess.ID, Data: string(data)})
+		})
+	}
 
 	// Register the session and close the shutdown gate in one critical
 	// section: a connect that finishes after DisposeAll must not insert a
@@ -298,18 +319,27 @@ func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOption
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
-		sess.batcher.Discard()
+		if sess.batcher != nil {
+			sess.batcher.Discard()
+		}
 		_ = conn.Close()
 		return ConnectResult{}, &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
 	}
 	m.sessions[sess.ID] = sess
 	m.mu.Unlock()
 
-	// Output pumps: stdout and stderr both feed the same batcher (the
-	// mutex serialises appends, so per-stream order is preserved).
-	sess.pumps.Add(2)
-	go m.pump(sess, conn.Stdout())
-	go m.pump(sess, conn.Stderr())
+	if !headless {
+		// Output pumps: stdout and stderr both feed the same batcher (the
+		// mutex serialises appends, so per-stream order is preserved).
+		if r := conn.Stdout(); r != nil {
+			sess.pumps.Add(1)
+			go m.pump(sess, r)
+		}
+		if r := conn.Stderr(); r != nil {
+			sess.pumps.Add(1)
+			go m.pump(sess, r)
+		}
+	}
 
 	// Wait pump: a remote close or transport failure ends the session once.
 	// Wait can return (exit-status received) while the tail of the stream is
@@ -416,6 +446,28 @@ func (m *Manager) Exec(sessionID string, ctx context.Context, command string, ti
 		return "", &Error{Code: apperror.Unknown, Message: "Exec is unavailable for this session"}
 	}
 	return p.Exec(ctx, command, timeout)
+}
+
+// ExecDetailed runs a non-interactive command over the session's SSH
+// connection and returns structured stdout, stderr, exit code, and truncation
+// metadata. If the underlying Conn only implements ExecProvider, it falls back
+// to Exec.
+func (m *Manager) ExecDetailed(sessionID string, ctx context.Context, command string, opts sshclient.ExecOptions) (sshclient.ExecResult, error) {
+	sess := m.get(sessionID)
+	if sess == nil {
+		return sshclient.ExecResult{}, &Error{Code: apperror.SessionNotFound, Message: fmt.Sprintf("Session not found: %s", sessionID)}
+	}
+	if p, ok := sess.conn.(DetailedExecProvider); ok {
+		return p.ExecDetailed(ctx, command, opts)
+	}
+	if p, ok := sess.conn.(ExecProvider); ok {
+		out, err := p.Exec(ctx, command, opts.Timeout)
+		if err != nil {
+			return sshclient.ExecResult{}, err
+		}
+		return sshclient.ExecResult{Stdout: out, ExitCode: 0, HasExitCode: true}, nil
+	}
+	return sshclient.ExecResult{}, &Error{Code: apperror.Unknown, Message: "Exec is unavailable for this session"}
 }
 
 // CanDial reports whether the session can open a direct-tcpip channel.
@@ -590,7 +642,9 @@ func (s *Session) end(err error) {
 func (s *Session) finish() {
 	s.localClose.Store(true)
 	_ = s.conn.Close()
-	s.batcher.Close()
+	if s.batcher != nil {
+		s.batcher.Close()
+	}
 	m := s.manager
 	m.mu.Lock()
 	delete(m.sessions, s.ID)
@@ -607,7 +661,9 @@ func (s *Session) finish() {
 func (s *Session) disposeQuiet() {
 	s.endOnce.Do(func() {
 		s.localClose.Store(true)
-		s.batcher.Discard()
+		if s.batcher != nil {
+			s.batcher.Discard()
+		}
 		_ = s.conn.Close()
 		s.manager.mu.Lock()
 		delete(s.manager.sessions, s.ID)
