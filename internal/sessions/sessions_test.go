@@ -315,6 +315,50 @@ func TestManagerHostKeyTrustTiming(t *testing.T) {
 	}
 }
 
+// TestManagerConnectUnknownHostKeyDefaultConnector reproduces the default
+// connector path against a real SSH server with an unknown host key: the
+// failed result is converted to a nil Conn, no typed-nil Close panic occurs,
+// and no session or event leaks.
+func TestManagerConnectUnknownHostKeyDefaultConnector(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(user, pass string) bool { return true })
+	sink := &recordSink{}
+	m, h, k := newTestManager(t, t.TempDir(), sink)
+	hostID := addHost(t, h, "lab", srv.Addr, "user")
+	host, port := splitHostPort(t, srv.Addr)
+
+	_, err := m.Connect(context.Background(), hostID, ConnectOptions{Password: "secret"})
+	assertErrorCode(t, err, apperror.HostKeyUnknown)
+	if got := srv.AuthAttempts(); got != 0 {
+		t.Fatalf("auth attempts after rejected host key = %d, want 0", got)
+	}
+	check, err := k.Check(host, port, srv.HostKeyFingerprint())
+	if err != nil || check.Status != "unknown" {
+		t.Fatalf("unknown key persisted: %+v / %v", check, err)
+	}
+	m.mu.Lock()
+	sessions, inflight := len(m.sessions), len(m.inflight)
+	m.mu.Unlock()
+	if sessions != 0 || inflight != 0 {
+		t.Fatalf("manager state after rejected connect = %d sessions, %d inflight, want 0/0", sessions, inflight)
+	}
+	if got := sink.total(); got != 0 {
+		t.Fatalf("rejected connect emitted %d events, want 0", got)
+	}
+}
+
+// TestDefaultConnectorFailedResultIsNilConn pins the Go convention boundary:
+// an erroneous sshclient.Connect result must cross the Connector interface as
+// a nil Conn, never a typed-nil *sshclient.Session that would panic on Close.
+func TestDefaultConnectorFailedResultIsNilConn(t *testing.T) {
+	m := New(Deps{Hosts: hosts.New(t.TempDir())})
+	conn, err := m.connector.Connect(context.Background(), sshclient.Options{})
+	assertErrorCode(t, err, apperror.Unknown)
+	if conn != nil {
+		t.Fatalf("default connector returned non-nil Conn on error: %T", conn)
+	}
+}
+
 // TestManagerClosedOnce: a remote close racing a local Disconnect emits
 // session:closed exactly once.
 func TestManagerClosedOnce(t *testing.T) {

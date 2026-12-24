@@ -69,7 +69,7 @@ npm run build:wails -- --manifest
 node scripts/check-bundle.mjs
 ```
 
-脚本读取 `frontend/dist/.vite/manifest.json`，统计从 `index.html` 入口可达的静态 JS import 文件总大小并与 1.5 MB 预算比较；动态 import（例如懒加载的编辑器分块）和非初始加载资源不计入。CI 在 `go vet` / `go test` 前执行该检查并删除 `frontend/dist/.vite`，避免 manifest 被嵌入打包产物。
+脚本读取 `frontend/dist/.vite/manifest.json`，统计从 `index.html` 入口可达的静态 JS import 文件总大小并与 1.35 MB 初始预算比较；动态 import（例如懒加载的编辑器与 Markdown 分块）和非初始加载资源不计入初始预算。脚本同时沿静态和动态 import 统计完整可达 JS 图（包含传递与共享依赖，循环只计一次，同一文件被多个 manifest 键引用时按文件去重；CSS 等非 JS 资源不计），并与 2.65 MB 总预算比较。缺少静态或动态 import 引用的 manifest 分块会报错。CI 在 `go vet` / `go test` 前执行该检查并删除 `frontend/dist/.vite`，避免 manifest 被嵌入打包产物。
 
 macOS 可选原生 WebView smoke 在构建前端后手动运行，不属于 `npm test` 或 CI：
 

@@ -152,6 +152,29 @@ func TestDiagnosticsWhitelistsCodesAndSuccess(t *testing.T) {
 	}
 }
 
+func TestDiagnosticsCancelledOutcomePreservesPrivacy(t *testing.T) {
+	var buf bytes.Buffer
+	a, _ := testApp(t)
+	a.diag = diagnosticsFromEnv(func(string) string { return "1" }, &buf)
+
+	const secret = "secret-cancelled-detail"
+	err := apperror.Wrap(apperror.Cancelled, secret, errors.New(secret))
+	a.diagnose(diagOperationTransferCancel, &err)()
+
+	raw := buf.String()
+	if strings.Contains(raw, secret) {
+		t.Fatalf("cancelled diagnostics leaked raw error text: %q", raw)
+	}
+	recs := decodeDiagnostics(t, &buf)
+	if len(recs) != 1 {
+		t.Fatalf("records = %+v, want 1", recs)
+	}
+	rec := recs[0]
+	if rec.Operation != "transfer.cancel" || rec.Outcome != "cancelled" || rec.Code != apperror.Cancelled {
+		t.Fatalf("cancelled record = %+v, want transfer.cancel cancelled CANCELLED", rec)
+	}
+}
+
 func TestDiagnosticsLifecycle(t *testing.T) {
 	var buf bytes.Buffer
 	a, _ := testApp(t)

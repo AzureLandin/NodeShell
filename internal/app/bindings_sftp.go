@@ -198,7 +198,8 @@ func (a *App) transferManager() (*sftpservice.TransferManager, error) {
 }
 
 // TransferGetTasks returns a snapshot of all active and recent transfer tasks.
-func (a *App) TransferGetTasks() ([]sftpservice.TransferTaskDTO, error) {
+func (a *App) TransferGetTasks() (tasks []sftpservice.TransferTaskDTO, err error) {
+	defer a.diagnose(diagOperationTransferList, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return nil, err
@@ -269,7 +270,8 @@ func (a *App) TransferChooseDownloadTarget(sessionID, remotePath, defaultName st
 }
 
 // TransferCancel cancels a queued or running transfer task.
-func (a *App) TransferCancel(taskID string) error {
+func (a *App) TransferCancel(taskID string) (err error) {
+	defer a.diagnose(diagOperationTransferCancel, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return err
@@ -288,7 +290,8 @@ func (a *App) TransferRetry(taskID string) (id string, err error) {
 }
 
 // TransferClear removes a finished task from history.
-func (a *App) TransferClear(taskID string) error {
+func (a *App) TransferClear(taskID string) (err error) {
+	defer a.diagnose(diagOperationTransferClear, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return err
@@ -297,7 +300,8 @@ func (a *App) TransferClear(taskID string) error {
 }
 
 // TransferClearCompleted removes all completed, cancelled, or failed tasks.
-func (a *App) TransferClearCompleted() error {
+func (a *App) TransferClearCompleted() (err error) {
+	defer a.diagnose(diagOperationTransferClearCompleted, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return err

@@ -4,8 +4,10 @@ import { readFileSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// 1.5 MB, using the same decimal unit Vite prints for build output.
-export const BUNDLE_BUDGET_BYTES = 1_500_000
+// 1.35 MB initial load and 2.65 MB complete reachable graph, using the same
+// decimal unit Vite prints for build output.
+export const BUNDLE_BUDGET_BYTES = 1_350_000
+export const TOTAL_BUNDLE_BUDGET_BYTES = 2_650_000
 export const DEFAULT_DIST_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -50,20 +52,13 @@ function readManifest(manifestPath) {
   return manifest
 }
 
-function collectInitialFiles(manifest, distDir) {
-  const entryKeys = Object.keys(manifest).filter((key) => manifest[key]?.isEntry === true)
-  if (entryKeys.length === 0) {
-    throw new Error('Vite manifest has no entry chunk')
-  }
-  // This is a single-page app: index.html is the only HTML entry. If a build
-  // emits additional isEntry chunks (for example a worker), they are not part
-  // of the initial document load.
-  const rootKeys = manifest['index.html']?.isEntry === true ? ['index.html'] : entryKeys
-  const visited = new Set()
+function collectReachableFiles(manifest, distDir, rootKeys, includeDynamic) {
+  const visitedKeys = new Set()
+  const seenFiles = new Map()
   const files = []
 
   function visit(key, referrer) {
-    if (visited.has(key)) return
+    if (visitedKeys.has(key)) return
     const chunk = manifest[key]
     if (!chunk || typeof chunk !== 'object') {
       throw new Error(`Vite manifest missing chunk "${key}" referenced by ${referrer}`)
@@ -71,40 +66,74 @@ function collectInitialFiles(manifest, distDir) {
     if (typeof chunk.file !== 'string' || chunk.file.length === 0) {
       throw new Error(`Vite manifest chunk "${key}" has no file`)
     }
-    visited.add(key)
+    visitedKeys.add(key)
 
-    files.push({ key, file: chunk.file })
-    // Only `imports` are loaded before the entry executes. `dynamicImports`
-    // (such as the lazy editor chunk) are intentionally excluded.
+    const absolutePath = resolve(distDir, chunk.file)
+    if (!seenFiles.has(absolutePath)) {
+      let size
+      try {
+        const stat = statSync(absolutePath)
+        if (!stat.isFile()) throw new Error('not a regular file')
+        size = stat.size
+      } catch (error) {
+        throw new Error(`missing bundle file for "${key}": ${chunk.file} (${error.message})`)
+      }
+      const entry = { key, file: chunk.file, bytes: size }
+      seenFiles.set(absolutePath, entry)
+      files.push(entry)
+    }
+
+    // Only `imports` are loaded before the entry executes; the complete graph
+    // also follows `dynamicImports` (such as the lazy editor/markdown chunks).
     if (Array.isArray(chunk.imports)) {
       for (const imported of chunk.imports) {
         visit(imported, `static import from "${key}"`)
+      }
+    }
+    if (includeDynamic && Array.isArray(chunk.dynamicImports)) {
+      for (const imported of chunk.dynamicImports) {
+        visit(imported, `dynamic import from "${key}"`)
       }
     }
   }
 
   for (const key of rootKeys) visit(key, 'entry')
 
-  return files.map(({ key, file }) => {
-    const absolutePath = resolve(distDir, file)
-    let size
-    try {
-      const stat = statSync(absolutePath)
-      if (!stat.isFile()) throw new Error('not a regular file')
-      size = stat.size
-    } catch (error) {
-      throw new Error(`missing bundle file for "${key}": ${file} (${error.message})`)
-    }
-    return { key, file, bytes: size }
-  })
+  return files
 }
 
-export function checkBundle(distDir, budgetBytes = BUNDLE_BUDGET_BYTES) {
+function collectRootKeys(manifest) {
+  const entryKeys = Object.keys(manifest).filter((key) => manifest[key]?.isEntry === true)
+  if (entryKeys.length === 0) {
+    throw new Error('Vite manifest has no entry chunk')
+  }
+  // This is a single-page app: index.html is the only HTML entry. If a build
+  // emits additional isEntry chunks (for example a worker), they are not part
+  // of the initial document load.
+  return manifest['index.html']?.isEntry === true ? ['index.html'] : entryKeys
+}
+
+export function checkBundle(
+  distDir,
+  budgetBytes = BUNDLE_BUDGET_BYTES,
+  totalBudgetBytes = TOTAL_BUNDLE_BUDGET_BYTES
+) {
   const manifestPath = resolve(distDir, '.vite', 'manifest.json')
   const manifest = readManifest(manifestPath)
-  const files = collectInitialFiles(manifest, distDir)
+  const rootKeys = collectRootKeys(manifest)
+  const files = collectReachableFiles(manifest, distDir, rootKeys, false)
+  const totalFiles = collectReachableFiles(manifest, distDir, rootKeys, true)
   const totalBytes = files.reduce((sum, item) => sum + item.bytes, 0)
-  return { manifestPath, files, totalBytes, budgetBytes }
+  const totalBundleBytes = totalFiles.reduce((sum, item) => sum + item.bytes, 0)
+  return {
+    manifestPath,
+    files,
+    totalBytes,
+    budgetBytes,
+    totalFiles,
+    totalBundleBytes,
+    totalBudgetBytes
+  }
 }
 
 function formatMb(bytes) {
@@ -123,9 +152,20 @@ function main() {
       console.log(`  ${item.key} -> ${item.file} (${item.bytes} bytes)`)
     }
     console.log(`Budget: ${result.budgetBytes} bytes (${formatMb(result.budgetBytes)})`)
+    console.log(
+      `Total production JS: ${result.totalBundleBytes} bytes (${formatMb(result.totalBundleBytes)}) across ${result.totalFiles.length} file(s)`
+    )
+    console.log(
+      `Total budget: ${result.totalBudgetBytes} bytes (${formatMb(result.totalBudgetBytes)})`
+    )
     if (result.totalBytes > result.budgetBytes) {
       throw new Error(
         `initial production JS exceeds budget by ${result.totalBytes - result.budgetBytes} bytes`
+      )
+    }
+    if (result.totalBundleBytes > result.totalBudgetBytes) {
+      throw new Error(
+        `total production JS exceeds budget by ${result.totalBundleBytes - result.totalBudgetBytes} bytes`
       )
     }
     console.log('Bundle size check passed.')

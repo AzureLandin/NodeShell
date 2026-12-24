@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import type { FitAddon } from '@xterm/addon-fit'
 import type { Terminal } from '@xterm/xterm'
 import type { TerminalMetrics } from './TerminalView'
@@ -16,6 +16,11 @@ interface TerminalSize {
 
 /** Structural ref so the hook can share the owner's live values across effects. */
 type LiveRef<T> = { current: T }
+
+interface ResizeOwner {
+  sessionId: string
+  lifetime: number
+}
 
 export interface TerminalResizeHost {
   sessionId: string
@@ -54,10 +59,66 @@ export function useTerminalResize({
   const inFlightSizeRef = useRef<TerminalSize | null>(null)
   const fitTimerRef = useRef<number | null>(null)
   const retryTimerRef = useRef<number | null>(null)
+  const rafRef = useRef<number | null>(null)
+  // Committed owner of the current terminal lifetime. Every async callback
+  // captures its lifetime so work from a disposed or previous-session instance
+  // is inert.
+  const ownerRef = useRef<ResizeOwner>({ sessionId, lifetime: 1 })
+
+  const clearScheduled = (): void => {
+    if (fitTimerRef.current != null) {
+      window.clearTimeout(fitTimerRef.current)
+      fitTimerRef.current = null
+    }
+    if (retryTimerRef.current != null) {
+      window.clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+    if (rafRef.current != null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+  }
+
+  const resetResizeState = (): void => {
+    clearScheduled()
+    desiredSizeRef.current = null
+    acknowledgedSizeRef.current = null
+    inFlightSizeRef.current = null
+  }
+
+  // Identity changes are committed only after a successful render. Aborted
+  // renders must leave the mounted session's timers and deduplication intact.
+  useLayoutEffect(() => {
+    const owner = ownerRef.current
+    if (owner.sessionId === sessionId) return
+    ownerRef.current = { sessionId, lifetime: owner.lifetime + 1 }
+    resetResizeState()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId])
+
+  const isCurrent = (lifetime: number, sid: string): boolean => {
+    const owner = ownerRef.current
+    return owner.lifetime === lifetime && owner.sessionId === sid && !disposedRef.current
+  }
+
+  const scheduleRaf = (lifetime: number, sid: string): void => {
+    if (rafRef.current != null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const handle = requestAnimationFrame(() => {
+      if (!isCurrent(lifetime, sid) || rafRef.current !== handle) return
+      rafRef.current = null
+      if (!visibleRef.current) return
+      syncTerminalSize(lifetime, sid)
+    })
+    rafRef.current = handle
+  }
 
   // Centralized terminal size synchronization with stateful deduplication & automatic retry
-  const syncTerminalSize = (): void => {
-    if (disposedRef.current || !visibleRef.current) return
+  const syncTerminalSize = (lifetime: number, sid: string): void => {
+    if (!isCurrent(lifetime, sid) || !visibleRef.current) return
     const currentTerm = termRef.current
     const currentFit = fitRef.current
     if (!currentTerm || !currentFit) return
@@ -102,14 +163,17 @@ export function useTerminalResize({
 
     inFlightSizeRef.current = target
     metricsRef.current.resizeIpcCount++
-    publishMetrics(sessionId, metricsRef.current)
+    publishMetrics(sid, metricsRef.current)
+    let dispatched = false
     void Promise.resolve()
       .then(() => {
-        if (disposedRef.current || !visibleRef.current) return
-        return window.api.sessions.resize(sessionId, cols, rows)
+        if (!isCurrent(lifetime, sid) || !visibleRef.current) return
+        dispatched = true
+        return window.api.sessions.resize(sid, cols, rows)
       })
       .then(() => {
-        if (disposedRef.current || !visibleRef.current) return
+        // Never acknowledge an operation that was skipped before reaching IPC.
+        if (!dispatched || !isCurrent(lifetime, sid) || !visibleRef.current) return
         acknowledgedSizeRef.current = target
         if (retryTimerRef.current != null) {
           window.clearTimeout(retryTimerRef.current)
@@ -118,21 +182,20 @@ export function useTerminalResize({
       })
       .catch(() => {
         // Keep desiredSizeRef intact on failure; schedule an automatic retry if still visible
-        if (disposedRef.current || !visibleRef.current) return
+        if (!dispatched || !isCurrent(lifetime, sid) || !visibleRef.current) return
         if (retryTimerRef.current == null) {
-          retryTimerRef.current = window.setTimeout(() => {
+          const handle = window.setTimeout(() => {
+            if (!isCurrent(lifetime, sid) || retryTimerRef.current !== handle) return
             retryTimerRef.current = null
-            if (!disposedRef.current && visibleRef.current) {
-              syncTerminalSize()
-            }
+            if (!visibleRef.current) return
+            syncTerminalSize(lifetime, sid)
           }, RESIZE_RETRY_DELAY_MS)
+          retryTimerRef.current = handle
         }
       })
       .finally(() => {
-        if (disposedRef.current) {
-          inFlightSizeRef.current = null
-          return
-        }
+        if (!isCurrent(lifetime, sid)) return
+        if (inFlightSizeRef.current !== target) return
         inFlightSizeRef.current = null
         const latest = desiredSizeRef.current
         if (
@@ -140,56 +203,69 @@ export function useTerminalResize({
           visibleRef.current &&
           (latest.cols !== target.cols || latest.rows !== target.rows)
         ) {
-          syncTerminalSize()
+          syncTerminalSize(lifetime, sid)
         }
       })
   }
 
   const scheduleFit = (immediate = false): void => {
     if (disposedRef.current || !visibleRef.current) return
+    const owner = ownerRef.current
+    if (sessionId !== owner.sessionId) return
+    const { lifetime } = owner
+    const sid = owner.sessionId
+
     if (fitTimerRef.current != null) {
       window.clearTimeout(fitTimerRef.current)
       fitTimerRef.current = null
     }
     if (immediate) {
-      requestAnimationFrame(() => {
-        if (!disposedRef.current && visibleRef.current) syncTerminalSize()
-      })
+      scheduleRaf(lifetime, sid)
       return
     }
-    fitTimerRef.current = window.setTimeout(() => {
+    if (rafRef.current != null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const handle = window.setTimeout(() => {
+      if (!isCurrent(lifetime, sid) || fitTimerRef.current !== handle) return
       fitTimerRef.current = null
-      requestAnimationFrame(() => {
-        if (!disposedRef.current && visibleRef.current) syncTerminalSize()
-      })
+      if (!visibleRef.current) return
+      scheduleRaf(lifetime, sid)
     }, RESIZE_DEBOUNCE_MS)
+    fitTimerRef.current = handle
   }
 
   const cancelTimers = (): void => {
-    if (fitTimerRef.current != null) {
-      window.clearTimeout(fitTimerRef.current)
-      fitTimerRef.current = null
-    }
-    if (retryTimerRef.current != null) {
-      window.clearTimeout(retryTimerRef.current)
-      retryTimerRef.current = null
-    }
+    clearScheduled()
   }
 
   const observeContainer = (element: HTMLElement): (() => void) => {
+    const owner = ownerRef.current
+    if (sessionId !== owner.sessionId) return () => undefined
+    const lifetime = owner.lifetime
+    const sid = owner.sessionId
+    let active = true
     const ro = new ResizeObserver(() => {
+      if (!active || !isCurrent(lifetime, sid)) return
       metricsRef.current.resizeObserverCount++
-      publishMetrics(sessionId, metricsRef.current)
+      publishMetrics(sid, metricsRef.current)
       scheduleFit(false)
     })
     ro.observe(element)
-    return () => ro.disconnect()
+    return () => {
+      active = false
+      ro.disconnect()
+    }
   }
 
   /** Release scheduling state when the owning terminal instance is torn down. */
   const dispose = (): void => {
-    cancelTimers()
-    inFlightSizeRef.current = null
+    const owner = ownerRef.current
+    // A stale session's teardown must not invalidate the committed replacement.
+    if (owner.sessionId !== sessionId) return
+    ownerRef.current = { sessionId, lifetime: owner.lifetime + 1 }
+    resetResizeState()
   }
 
   return { scheduleFit, observeContainer, cancelTimers, dispose }

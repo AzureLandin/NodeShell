@@ -158,13 +158,14 @@ func (f ConnectorFunc) Connect(ctx context.Context, opts sshclient.Options) (Con
 
 // Manager tracks every interactive session and every in-flight connect.
 type Manager struct {
-	hosts     Hosts
-	hostKeys  sshclient.HostKeys
-	creds     Credentials
-	readKey   credentials.PrivateKeyReader
-	connector Connector
-	sink      EventSink
-	uuid      func() string
+	hosts          Hosts
+	hostKeys       sshclient.HostKeys
+	creds          Credentials
+	readKey        credentials.PrivateKeyReader
+	connector      Connector
+	sink           EventSink
+	uuid           func() string
+	outputObserver OutputObserver
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -186,13 +187,20 @@ type Deps struct {
 	Sink      EventSink
 	Connector Connector
 	UUID      func() string
+	// OutputObserver optionally receives one privacy-safe terminal output
+	// summary per published interactive session when it ends. Nil disables it.
+	OutputObserver OutputObserver
 }
 
 // New builds a Manager.
 func New(d Deps) *Manager {
 	if d.Connector == nil {
 		d.Connector = ConnectorFunc(func(ctx context.Context, opts sshclient.Options) (Conn, error) {
-			return sshclient.Connect(ctx, opts)
+			sess, err := sshclient.Connect(ctx, opts)
+			if err != nil {
+				return nil, err
+			}
+			return sess, nil
 		})
 	}
 	if d.UUID == nil {
@@ -202,194 +210,29 @@ func New(d Deps) *Manager {
 		d.Sink = nopSink{}
 	}
 	return &Manager{
-		hosts:     d.Hosts,
-		hostKeys:  d.HostKeys,
-		creds:     d.Creds,
-		readKey:   d.ReadKey,
-		connector: d.Connector,
-		sink:      d.Sink,
-		uuid:      d.UUID,
-		sessions:  map[string]*Session{},
-		inflight:  map[string]context.CancelFunc{},
+		hosts:          d.Hosts,
+		hostKeys:       d.HostKeys,
+		creds:          d.Creds,
+		readKey:        d.ReadKey,
+		connector:      d.Connector,
+		sink:           d.Sink,
+		uuid:           d.UUID,
+		outputObserver: d.OutputObserver,
+		sessions:       map[string]*Session{},
+		inflight:       map[string]context.CancelFunc{},
 	}
 }
-
-// Connect establishes a session for the host, returning once the SSH
-// connection, PTY and shell are fully usable. The connect is registered
-// in-flight so CancelConnect can abort it; a session that has already
-// completed is never affected.
-func (m *Manager) Connect(ctx context.Context, hostID string, opts ConnectOptions) (ConnectResult, error) {
-	return m.connect(ctx, hostID, opts, false)
-}
-
-// ConnectHeadless establishes a headless SSH session without opening an
-// interactive PTY or shell, suitable for non-interactive exec and SFTP.
-func (m *Manager) ConnectHeadless(ctx context.Context, hostID string, opts ConnectOptions) (ConnectResult, error) {
-	return m.connect(ctx, hostID, opts, true)
-}
-
-func (m *Manager) connect(ctx context.Context, hostID string, opts ConnectOptions, noShell bool) (ConnectResult, error) {
-	host, ok, err := m.hostsByID(hostID)
-	if err != nil {
-		return ConnectResult{}, err
-	}
-	if !ok {
-		return ConnectResult{}, &Error{Code: apperror.HostNotFound, Message: fmt.Sprintf("Host not found: %s", hostID)}
-	}
-
-	sshOpts := sshclient.Options{
-		Host:                host.Host,
-		Port:                host.Port,
-		Username:            host.Username,
-		AuthMethod:          host.AuthMethod,
-		Password:            opts.Password,
-		PrivateKeyPath:      host.PrivateKeyPath,
-		AcceptHostKey:       opts.AcceptHostKey,
-		ExpectedFingerprint: opts.ExpectedFingerprint,
-		HostKeys:            m.hostKeys,
-		NoShell:             noShell,
-	}
-	// Credentials: only an actual keyring hit is used; the persisted
-	// credentialsSaved flag is ignored (a stale flag must never decide the
-	// lookup). Options password wins over the stored one.
-	if m.creds != nil {
-		secrets, found, err := m.creds.Get(hostID)
-		if err != nil {
-			return ConnectResult{}, err
-		}
-		if found {
-			if sshOpts.Password == "" {
-				sshOpts.Password = secrets.Password
-			}
-			sshOpts.PrivateKey = secrets.PrivateKey
-		}
-	}
-	if sshOpts.PrivateKey == "" && sshOpts.PrivateKeyPath != "" {
-		sshOpts.KeyReader = m.readKey
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	connectID := m.uuid()
-	m.mu.Lock()
-	if m.closing {
-		m.mu.Unlock()
-		return ConnectResult{}, &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
-	}
-	m.inflight[connectID] = cancel
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.inflight, connectID)
-		m.mu.Unlock()
-	}()
-
-	conn, err := m.connector.Connect(ctx, sshOpts)
-	if err != nil {
-		return ConnectResult{}, err
-	}
-
-	fp := conn.Fingerprint()
-	if opts.ExpectedFingerprint != "" {
-		want := sshclient.NormalizeFingerprint(opts.ExpectedFingerprint)
-		if want == "" || fp != want {
-			_ = conn.Close()
-			return ConnectResult{}, &sshclient.Error{Code: apperror.HostKeyUnknown, Message: "Host key does not match the expected fingerprint", Fingerprint: fp}
-		}
-	}
-
-	// acceptHostKey is remembered only now that the SSH connection AND the
-	// PTY shell succeeded — an auth failure never pollutes the trust store. A
-	// failed remember is an observable connect failure: the accepted key was
-	// not persisted, so the session must not be handed out.
-	if opts.AcceptHostKey {
-		if fp != "" {
-			if err := m.hostKeys.Remember(host.Host, host.Port, fp); err != nil {
-				_ = conn.Close()
-				return ConnectResult{}, err
-			}
-		}
-	}
-
-	sess := &Session{
-		manager: m,
-		ID:      m.uuid(),
-		hostID:  hostID,
-		conn:    conn,
-	}
-	headless := noShell || (conn.Stdout() == nil && conn.Stderr() == nil)
-	if !headless {
-		sess.batcher = newSessionBatcher(func(data []byte) {
-			m.sink.Emit(EventSessionData, DataEvent{SessionID: sess.ID, Data: string(data)})
-		})
-	}
-
-	// Register the session and close the shutdown gate in one critical
-	// section: a connect that finishes after DisposeAll must not insert a
-	// session post-shutdown.
-	m.mu.Lock()
-	if m.closing {
-		m.mu.Unlock()
-		if sess.batcher != nil {
-			sess.batcher.Discard()
-		}
-		_ = conn.Close()
-		return ConnectResult{}, &Error{Code: apperror.Cancelled, Message: "Connection cancelled"}
-	}
-	m.sessions[sess.ID] = sess
-	m.mu.Unlock()
-
-	if !headless {
-		// Output pumps: stdout and stderr both feed the same batcher (the
-		// mutex serialises appends, so per-stream order is preserved).
-		if r := conn.Stdout(); r != nil {
-			sess.pumps.Add(1)
-			go m.pump(sess, r)
-		}
-		if r := conn.Stderr(); r != nil {
-			sess.pumps.Add(1)
-			go m.pump(sess, r)
-		}
-	}
-
-	// Wait pump: a remote close or transport failure ends the session once.
-	// Wait can return (exit-status received) while the tail of the stream is
-	// still in flight, so the end path drains the pumps before it closes the
-	// batcher.
-	go func() {
-		err := conn.Wait()
-		sess.pumps.Wait() // never close the batcher ahead of the output pumps
-		m.waitEnd(sess, err)
-	}()
-
-	return ConnectResult{SessionID: sess.ID}, nil
-}
-
-// hostsByID resolves the host config. A nil Hosts dependency (uninitialised
-// manager) is an observable error, never fake success.
-func (m *Manager) hostsByID(hostID string) (hosts.HostConfig, bool, error) {
-	if m.hosts == nil {
-		return hosts.HostConfig{}, false, errUnavailable
-	}
-	return m.hosts.GetByID(hostID)
-}
-
-// errUnavailable is returned when the manager was not wired with a hosts
-// store (startup failure), so calls fail observably.
-var errUnavailable = errors.New("nodeshell: sessions not initialised")
 
 // CancelConnect aborts every in-flight connect; established sessions are
-// unaffected.
+// unaffected. Cancellation runs under the manager lock and only touches
+// entries still registered in-flight (a published connect removed its entry
+// under that same lock), so an established session can never be cancelled.
 func (m *Manager) CancelConnect() {
 	m.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(m.inflight))
-	for _, c := range m.inflight {
-		cancels = append(cancels, c)
+	for _, cancel := range m.inflight {
+		cancel()
 	}
 	m.mu.Unlock()
-	for _, c := range cancels {
-		c()
-	}
 }
 
 // Write sends data to the session's stdin. Same-session writes are
@@ -517,12 +360,15 @@ func (m *Manager) Dial(sessionID, network, addr string) (net.Conn, error) {
 }
 
 // DisposeAll tears down every session and in-flight connect quietly (app
-// shutdown); no events are emitted. The closing gate rejects any connect that
-// finishes afterwards, so no session can be inserted after shutdown.
+// shutdown); no events are emitted. Raising the closing gate and cancelling
+// every current in-flight connect happen in one critical section, and any
+// session that wins the publish lock first is snapshotted and disposed.
 func (m *Manager) DisposeAll() {
-	m.CancelConnect()
 	m.mu.Lock()
 	m.closing = true
+	for _, cancel := range m.inflight {
+		cancel()
+	}
 	all := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		all = append(all, s)
@@ -614,6 +460,9 @@ type Session struct {
 	// fault that a pump already surfaced can never be swallowed by a racing
 	// clean end(nil) winning the once. CompareAndSwap keeps the first writer.
 	firstFault atomic.Pointer[error]
+	// outputStarted is the interactive lifetime start, zero unless an
+	// OutputObserver is configured when the session is published.
+	outputStarted time.Time
 
 	endOnce sync.Once
 }
@@ -674,6 +523,7 @@ func (s *Session) finish() {
 		m.sink.Emit(EventSessionError, ErrorEvent{SessionID: s.ID, Error: AppError{Code: errorCode(*err), Message: (*err).Error()}})
 	}
 	m.sink.Emit(EventSessionClosed, ClosedEvent{SessionID: s.ID})
+	s.summarizeOutput()
 }
 
 // disposeQuiet closes everything without events (app shutdown path). The
@@ -689,6 +539,7 @@ func (s *Session) disposeQuiet() {
 		s.manager.mu.Lock()
 		delete(s.manager.sessions, s.ID)
 		s.manager.mu.Unlock()
+		s.summarizeOutput()
 	})
 }
 

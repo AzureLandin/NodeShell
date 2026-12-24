@@ -3,8 +3,8 @@ import { bindStyles } from '../../ui/class-names'
 import { useTranslation } from 'react-i18next'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faTerminal } from '@fortawesome/free-solid-svg-icons'
-import { AgentMarkdown } from './AgentMarkdown'
 import { AgentToolCall } from './AgentToolCall'
+import { LazyAgentMarkdown } from './LazyAgentMarkdown'
 import type { AgentEntry } from './agent-transcript'
 
 export type { AgentEntry } from './agent-transcript'
@@ -60,7 +60,7 @@ function renderEntries(entries: AgentEntry[]): React.ReactNode[] {
           {entry.kind === 'user' ? (
             <p className={classes('agent-msg-text')}>{entry.text}</p>
           ) : (
-            <AgentMarkdown text={entry.text} />
+            <LazyAgentMarkdown text={entry.text} />
           )}
         </div>
       )

@@ -2,10 +2,10 @@ package sftpservice
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -59,22 +59,23 @@ type TransferTaskDTO struct {
 
 // Task represents an internal transfer task item managed by TransferManager.
 type Task struct {
-	id           string
-	sessionID    string
-	sessionTitle string
-	direction    TransferDirection
-	name         string
-	remoteDir    string // for upload: target remote directory
-	remotePath   string // for download: source remote file; for upload: remoteDir/name
-	localPath    string // for upload: source file; for download: target local file
-	transferred  int64
-	total        int64
-	state        TransferState
-	err          string
-	createdAt    int64
-	startedAt    int64
-	finishedAt   int64
-	retryOf      string
+	id                 string
+	sessionID          string
+	sessionTitle       string
+	direction          TransferDirection
+	name               string
+	remoteDir          string // for upload: target remote directory
+	remotePath         string // for download: source remote file; for upload: remoteDir/name
+	localPath          string // for upload: source file; for download: target local file
+	transferred        int64
+	total              int64
+	totalAuthoritative bool // first progress total overrides the enqueue size hint
+	state              TransferState
+	err                string
+	createdAt          int64
+	startedAt          int64
+	finishedAt         int64
+	retryOf            string
 
 	cancel context.CancelFunc
 }
@@ -121,15 +122,10 @@ type TransferManager struct {
 	runner         TransferRunner
 	tasks          map[string]*Task
 	queue          []string // FIFO task IDs
+	completed      []*Task  // bounded sorted terminal history
 	runningGlobal  int
 	runningSession map[string]int
 	closed         bool
-}
-
-type scheduledLaunch struct {
-	task *Task
-	ctx  context.Context
-	dto  TransferTaskDTO
 }
 
 const (
@@ -156,6 +152,7 @@ func NewTransferManager(deps TransferManagerDeps) *TransferManager {
 		runner:         deps.Runner,
 		tasks:          make(map[string]*Task),
 		queue:          make([]string, 0),
+		completed:      make([]*Task, 0, maxCompletedTaskHistory+1),
 		runningSession: make(map[string]int),
 	}
 }
@@ -163,14 +160,17 @@ func NewTransferManager(deps TransferManagerDeps) *TransferManager {
 // GetTasks returns a snapshot of all tracked transfer tasks.
 func (m *TransferManager) GetTasks() []TransferTaskDTO {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	out := make([]TransferTaskDTO, 0, len(m.tasks))
 	for _, t := range m.tasks {
 		out = append(out, t.toDTO())
 	}
+	m.mu.RUnlock()
+
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt < out[j].CreatedAt
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].TaskID < out[j].TaskID
 	})
 	return out
 }
@@ -304,14 +304,14 @@ func (m *TransferManager) Cancel(taskID string) error {
 	if task.state == StateQueued {
 		for i, qid := range m.queue {
 			if qid == taskID {
-				m.queue = append(m.queue[:i], m.queue[i+1:]...)
+				m.queue = slices.Delete(m.queue, i, i+1)
 				break
 			}
 		}
 		task.state = StateCancelled
 		task.finishedAt = time.Now().UnixMilli()
 		dto := task.toDTO()
-		m.pruneCompletedLocked()
+		m.recordCompletedLocked(task)
 		m.mu.Unlock()
 
 		m.sink.Emit(EventTransferTask, dto)
@@ -393,6 +393,7 @@ func (m *TransferManager) Clear(taskID string) error {
 		return errf(apperror.Unknown, "Cannot clear an active transfer task")
 	}
 	delete(m.tasks, taskID)
+	m.removeCompletedLocked(task)
 	return nil
 }
 
@@ -401,11 +402,7 @@ func (m *TransferManager) ClearCompleted() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	for id, t := range m.tasks {
-		if t.state == StateSucceeded || t.state == StateFailed || t.state == StateCancelled {
-			delete(m.tasks, id)
-		}
-	}
+	m.clearCompletedLocked()
 	return nil
 }
 
@@ -419,14 +416,10 @@ func (m *TransferManager) DisposeSession(sessionID string) {
 	now := time.Now().UnixMilli()
 	var dtosToEmit []TransferTaskDTO
 
-	kept := m.queue[:0]
-	for _, qid := range m.queue {
-		if t, ok := m.tasks[qid]; ok && t.sessionID == sessionID {
-			continue
-		}
-		kept = append(kept, qid)
-	}
-	m.queue = kept
+	m.queue = slices.DeleteFunc(m.queue, func(qid string) bool {
+		t, ok := m.tasks[qid]
+		return ok && t.sessionID == sessionID
+	})
 
 	for _, t := range m.tasks {
 		if t.sessionID != sessionID {
@@ -437,14 +430,12 @@ func (m *TransferManager) DisposeSession(sessionID string) {
 			t.state = StateCancelled
 			t.finishedAt = now
 			dtosToEmit = append(dtosToEmit, t.toDTO())
+			m.recordCompletedLocked(t)
 		case StateRunning, StateFinalizing:
 			if t.cancel != nil {
 				t.cancel()
 			}
 		}
-	}
-	if len(dtosToEmit) > 0 {
-		m.pruneCompletedLocked()
 	}
 	closed := m.closed
 	m.mu.Unlock()
@@ -476,6 +467,7 @@ func (m *TransferManager) Dispose() {
 			t.state = StateCancelled
 			t.finishedAt = now
 			dtosToEmit = append(dtosToEmit, t.toDTO())
+			m.recordCompletedLocked(t)
 		case StateRunning, StateFinalizing:
 			if t.cancel != nil {
 				t.cancel()
@@ -499,104 +491,27 @@ func (m *TransferManager) Dispose() {
 	}
 }
 
-func (m *TransferManager) enqueueAndSchedule(taskIDs []string) {
-	m.mu.Lock()
-	if !m.closed {
-		for _, id := range taskIDs {
-			if t, ok := m.tasks[id]; ok && t.state == StateQueued {
-				m.queue = append(m.queue, id)
-			}
-		}
-	}
-	launches := m.scheduleLocked()
-	m.mu.Unlock()
-
-	m.startLaunches(launches)
-}
-
-func (m *TransferManager) schedule() {
-	m.mu.Lock()
-	launches := m.scheduleLocked()
-	m.mu.Unlock()
-
-	m.startLaunches(launches)
-}
-
-func (m *TransferManager) startLaunches(launches []scheduledLaunch) {
-	for _, l := range launches {
-		m.sink.Emit(EventTransferTask, l.dto)
-		go func(t *Task, c context.Context) {
-			defer m.wg.Done()
-			m.runTask(t, c)
-		}(l.task, l.ctx)
-	}
-}
-
-// scheduleLocked picks runnable tasks from the queue respecting concurrency caps.
-// m.wg.Add(1) is called here under m.mu so it never races with Dispose()'s m.wg.Wait().
-func (m *TransferManager) scheduleLocked() []scheduledLaunch {
-	if m.closed {
-		return nil
-	}
-	var launches []scheduledLaunch
-	for m.runningGlobal < MaxGlobalConcurrentTransfers && len(m.queue) > 0 {
-		pickedIndex := -1
-		for i, taskID := range m.queue {
-			task, ok := m.tasks[taskID]
-			if !ok {
-				continue
-			}
-			if m.runningSession[task.sessionID] < MaxSessionConcurrentTransfers {
-				pickedIndex = i
-				break
-			}
-		}
-		if pickedIndex == -1 {
-			break
-		}
-
-		taskID := m.queue[pickedIndex]
-		m.queue = append(m.queue[:pickedIndex], m.queue[pickedIndex+1:]...)
-		task := m.tasks[taskID]
-
-		task.state = StateRunning
-		task.startedAt = time.Now().UnixMilli()
-		m.runningGlobal++
-		m.runningSession[task.sessionID]++
-
-		ctx, cancel := context.WithCancel(context.Background())
-		task.cancel = cancel
-		m.wg.Add(1)
-
-		launches = append(launches, scheduledLaunch{
-			task: task,
-			ctx:  ctx,
-			dto:  task.toDTO(),
-		})
-	}
-	return launches
-}
-
 // runTask executes a transfer and handles completion, cancellation, and errors.
 func (m *TransferManager) runTask(task *Task, ctx context.Context) {
 	var runErr error
 
 	onProgress := func(transferred, total int64, finalizing bool) {
 		m.mu.Lock()
-		task.transferred = transferred
-		if total > 0 {
-			task.total = total
+		// Ignore callbacks after close, cancellation, removal, or completion so
+		// a captured runner callback cannot mutate terminal tasks or emit stale events.
+		if m.closed || (ctx != nil && ctx.Err() != nil) || m.tasks[task.id] != task ||
+			(task.state != StateRunning && task.state != StateFinalizing) {
+			m.mu.Unlock()
+			return
 		}
-		if finalizing && task.state == StateRunning {
-			task.state = StateFinalizing
+		if !task.applyProgressLocked(transferred, total, finalizing) {
+			m.mu.Unlock()
+			return
 		}
 		dto := task.toDTO()
-		closed := m.closed
 		m.mu.Unlock()
 
-		if !closed {
-			m.sink.Emit(EventTransferTask, dto)
-		}
+		m.sink.Emit(EventTransferTask, dto)
 	}
 
 	if m.runner != nil {
@@ -620,64 +535,5 @@ func (m *TransferManager) runTask(task *Task, ctx context.Context) {
 	if !closed {
 		m.sink.Emit(EventTransferTask, dto)
 		m.schedule()
-	}
-}
-
-func (m *TransferManager) completeTaskLocked(task *Task, ctx context.Context, runErr error) (TransferTaskDTO, context.CancelFunc, bool) {
-	cancel := task.cancel
-	task.cancel = nil
-	task.finishedAt = time.Now().UnixMilli()
-
-	switch {
-	case runErr == nil:
-		task.state = StateSucceeded
-		if task.total > 0 {
-			task.transferred = task.total
-		}
-	case errors.Is(runErr, context.Canceled), errors.Is(runErr, context.DeadlineExceeded):
-		task.state = StateCancelled
-	case ctx.Err() != nil && task.state != StateFinalizing:
-		task.state = StateCancelled
-	default:
-		task.state = StateFailed
-		task.err = runErr.Error()
-	}
-
-	m.runningGlobal--
-	m.runningSession[task.sessionID]--
-	if m.runningSession[task.sessionID] <= 0 {
-		delete(m.runningSession, task.sessionID)
-	}
-
-	dto := task.toDTO()
-	closed := m.closed
-	m.pruneCompletedLocked()
-	return dto, cancel, closed
-}
-
-// pruneCompletedLocked bounds m.tasks to at most maxCompletedTaskHistory
-// finished/failed/cancelled tasks, evicting the oldest finishedAt first.
-func (m *TransferManager) pruneCompletedLocked() {
-	var completed []*Task
-	for _, t := range m.tasks {
-		if t.state == StateSucceeded || t.state == StateFailed || t.state == StateCancelled {
-			completed = append(completed, t)
-		}
-	}
-	if len(completed) <= maxCompletedTaskHistory {
-		return
-	}
-	sort.Slice(completed, func(i, j int) bool {
-		if completed[i].finishedAt != completed[j].finishedAt {
-			return completed[i].finishedAt < completed[j].finishedAt
-		}
-		if completed[i].createdAt != completed[j].createdAt {
-			return completed[i].createdAt < completed[j].createdAt
-		}
-		return completed[i].id < completed[j].id
-	})
-	toDelete := len(completed) - maxCompletedTaskHistory
-	for i := 0; i < toDelete; i++ {
-		delete(m.tasks, completed[i].id)
 	}
 }

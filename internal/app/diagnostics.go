@@ -22,19 +22,27 @@ const (
 	diagOperationTransferChooseUpload    diagnosticOperation = "transfer.choose_upload_files"
 	diagOperationTransferChooseDownload  diagnosticOperation = "transfer.choose_download_target"
 	diagOperationTransferRetry           diagnosticOperation = "transfer.retry"
+	diagOperationTransferCancel          diagnosticOperation = "transfer.cancel"
+	diagOperationTransferClear           diagnosticOperation = "transfer.clear"
+	diagOperationTransferClearCompleted  diagnosticOperation = "transfer.clear_completed"
+	diagOperationTransferList            diagnosticOperation = "transfer.list"
+	diagOperationTransferTask            diagnosticOperation = "transfer.task"
+	diagOperationTerminalOutput          diagnosticOperation = "terminal.output"
 )
 
 type diagnosticOutcome string
 
 const (
-	diagOutcomeOK    diagnosticOutcome = "ok"
-	diagOutcomeError diagnosticOutcome = "error"
+	diagOutcomeOK        diagnosticOutcome = "ok"
+	diagOutcomeError     diagnosticOutcome = "error"
+	diagOutcomeCancelled diagnosticOutcome = "cancelled"
 )
 
 const diagCodeNone = "NONE"
 
 // diagnostics emits opt-in, local structured logs to stderr. Records contain
-// only fixed labels, a coarse outcome, a whitelisted error code and duration.
+// only fixed labels, a coarse outcome, a whitelisted error code,
+// operation-specific fixed fields and non-negative durations.
 type diagnostics struct {
 	logger *slog.Logger
 }
@@ -59,6 +67,9 @@ func (d *diagnostics) record(op diagnosticOperation, err error, duration time.Du
 	if err != nil {
 		outcome = diagOutcomeError
 		code = apperror.SafeCode(err)
+		if code == apperror.Cancelled {
+			outcome = diagOutcomeCancelled
+		}
 	}
 	if duration < 0 {
 		duration = 0

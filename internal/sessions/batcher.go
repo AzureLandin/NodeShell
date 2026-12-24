@@ -1,9 +1,9 @@
 package sessions
 
 import (
+	"bytes"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +72,7 @@ type outputBatcher struct {
 	adaptive     bool
 	emit         func(data []byte)
 	done         chan struct{}
+	pendingHint  int // capacity hint for the next empty pending buffer
 	stats        batcherStats
 }
 
@@ -188,58 +189,29 @@ func (b *outputBatcher) run() {
 			return
 		}
 		chunk := b.queue[0]
-		b.queue[0] = nil
-		b.queue = b.queue[1:]
-		if len(b.queue) == 0 {
-			b.queue = nil
-		}
+		copy(b.queue, b.queue[1:])
+		b.queue[len(b.queue)-1] = nil
+		b.queue = b.queue[:len(b.queue)-1]
 		b.stats.queueLen.Store(int64(len(b.queue)))
 		b.cond.Broadcast() // wake up any Add or Close waiting on maxBatches
 		b.mu.Unlock()
 
 		// Deliver to sink outside mu without holding any lock. The sink must
-		// not call back into this batcher (see type comment).
+		// not call back into this batcher (see type comment). The worker owns
+		// chunk exclusively, so a valid batch is emitted as-is; invalid bytes
+		// are replaced into a caller-owned buffer and the queued slice is
+		// never reused or mutated after delivery.
 		start := time.Now()
-		b.emit([]byte(toValidUTF8(string(chunk))))
+		origLen := len(chunk)
+		if !utf8.Valid(chunk) {
+			chunk = bytes.ToValidUTF8(chunk, []byte("\uFFFD"))
+		}
+		b.emit(chunk)
 		b.stats.sinkNs.Add(time.Since(start).Nanoseconds())
 		b.stats.sinkCalls.Add(1)
 		b.stats.emitBatches.Add(1)
-		b.stats.emitBytes.Add(int64(len(chunk)))
+		b.stats.emitBytes.Add(int64(origLen))
 	}
-}
-
-// toValidUTF8 replaces every maximal run of invalid UTF-8 bytes in s with a
-// single U+FFFD, equivalent to unicode/utf8.ToValidString (absent from this
-// toolchain).
-func toValidUTF8(s string) string {
-	if utf8.ValidString(s) {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s) + 8)
-	invalid := false // previous byte was part of an invalid sequence
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c < utf8.RuneSelf {
-			i++
-			invalid = false
-			b.WriteByte(c)
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if size == 1 {
-			i++
-			if !invalid {
-				b.WriteString("\uFFFD")
-				invalid = true
-			}
-			continue
-		}
-		b.WriteString(s[i : i+size])
-		i += size
-		invalid = false
-	}
-	return b.String()
 }
 
 // Add appends a raw read chunk to the pending buffer. If the batch queue is
@@ -250,6 +222,15 @@ func (b *outputBatcher) Add(p []byte) {
 	if b.closed || b.discarded || len(p) == 0 {
 		return
 	}
+	if b.pending == nil {
+		// pendingHint is a single-use capacity hint from the last full-buffer
+		// handoff. For tiny reads, speculatively allocate only a small
+		// multiple of the current read instead of the previous batch size.
+		if hint := min(b.pendingHint, b.batchCapLocked(), 2*len(p)); hint > len(p) {
+			b.pending = make([]byte, 0, hint)
+		}
+	}
+	b.pendingHint = 0
 	b.pending = append(b.pending, p...)
 	b.stats.recvBytes.Add(int64(len(p)))
 	b.flushReadyLocked()
@@ -356,6 +337,7 @@ func (b *outputBatcher) Close() {
 			b.enqueueLocked(out)
 		}
 	}
+	b.pendingHint = 0
 	b.drained = true
 	b.cond.Broadcast()
 	b.mu.Unlock()
@@ -381,6 +363,7 @@ func (b *outputBatcher) Discard() {
 	// be waiting for queue capacity with pending still referenced locally.
 	// Discard is the terminal no-emit operation and must release both buffers.
 	b.pending = nil
+	b.pendingHint = 0
 	b.queue = nil
 	b.stats.queueLen.Store(0)
 	b.cond.Broadcast()
@@ -463,10 +446,7 @@ func (b *outputBatcher) takeLocked(max int, final bool) []byte {
 		if !final {
 			return nil
 		}
-		n = max
-		if n > len(b.pending) {
-			n = len(b.pending)
-		}
+		n = min(max, len(b.pending))
 	}
 	if !final {
 		n -= trailingPartialLen(b.pending[:n])
@@ -474,11 +454,33 @@ func (b *outputBatcher) takeLocked(max int, final bool) []byte {
 			return nil
 		}
 	}
-	out := append([]byte(nil), b.pending[:n]...)
+	if n == len(b.pending) && cap(b.pending) <= 2*n+64 {
+		// Hand ownership of the whole pending buffer to the queue instead of
+		// copying it again. The worker owns the emitted slice exclusively.
+		out := b.pending[:n:n]
+		b.pendingHint = min(len(out), b.batchCapLocked())
+		b.pending = nil
+		return out
+	}
+	// Copy the batch out so the queue owns an independent backing array.
+	b.pendingHint = 0
+	out := make([]byte, n)
+	copy(out, b.pending[:n])
 	if n == len(b.pending) {
 		b.pending = nil
-	} else {
-		b.pending = append([]byte(nil), b.pending[n:]...)
+		return out
+	}
+	// Advance in place rather than memmoving the entire remainder on every
+	// split of a huge Add. out is a copy, so it neither aliases nor pins the
+	// pending backing array.
+	b.pending = b.pending[n:]
+	// Compact a small tail so a huge backing array is not retained across
+	// timers or Adds once most of it has been delivered, including when the
+	// remaining tail is exactly one full batch.
+	if len(b.pending) <= b.batchCapLocked() {
+		tail := make([]byte, len(b.pending))
+		copy(tail, b.pending)
+		b.pending = tail
 	}
 	return out
 }

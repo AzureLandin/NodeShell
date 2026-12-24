@@ -46,7 +46,11 @@ func (a *App) wireServices(ctx context.Context) {
 	}
 	a.wireSessions(a.hosts, a.known, a.creds, a.readKey, sink)
 	a.sftp = sftpservice.New(sftpservice.Deps{Opener: a.sessions, Sink: sink, Home: a.home})
-	a.transfer = sftpservice.NewTransferManager(sftpservice.TransferManagerDeps{SFTP: a.sftp, Sink: sink, Home: a.home})
+	transferSink := sftpservice.EventSink(sink)
+	if a.diag != nil {
+		transferSink = newTransferDiagnosticSink(sink, a.diag)
+	}
+	a.transfer = sftpservice.NewTransferManager(sftpservice.TransferManagerDeps{SFTP: a.sftp, Sink: transferSink, Home: a.home})
 	a.wireMonitor(sink)
 	a.wireTunnels()
 	a.wirePermission(sink)
@@ -57,16 +61,22 @@ func (a *App) wireServices(ctx context.Context) {
 	}
 }
 
+// wireSessions wires the session manager over the already-populated stores.
 func (a *App) wireSessions(h *hosts.Store, k *knownhosts.Store, c *credentials.Store, readKey credentials.PrivateKeyReader, sink sessions.EventSink) {
 	if h == nil || k == nil {
 		return
 	}
+	var outputObserver sessions.OutputObserver
+	if a.diag != nil {
+		outputObserver = newTerminalOutputObserver(a.diag)
+	}
 	a.sessions = sessions.New(sessions.Deps{
-		Hosts:    h,
-		HostKeys: k,
-		Creds:    c,
-		ReadKey:  readKey,
-		Sink:     sink,
+		Hosts:          h,
+		HostKeys:       k,
+		Creds:          c,
+		ReadKey:        readKey,
+		Sink:           sink,
+		OutputObserver: outputObserver,
 	})
 }
 

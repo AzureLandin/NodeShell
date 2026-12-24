@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { StrictMode } from 'react'
 import { act, render, waitFor } from '@testing-library/react'
 import { TerminalView } from '../../src/renderer/src/features/sessions/TerminalView'
 import { MAX_WRITE_CHARS_PER_FRAME } from '../../src/renderer/src/features/sessions/terminal-output'
 import { burstPayloads } from '../support/terminal-payloads'
 import { installFakeApi, type FakeApi } from '../support/helpers'
+import { deferred } from '../support/deferred'
 import type { ResolvedTheme } from '../../src/shared/types'
 
 interface MockTermInstance {
@@ -110,6 +112,7 @@ describe('TerminalView Resize State Machine and Output Governance', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 
   it('dispatches valid initial size to sessions.resize on first visible render', async () => {
@@ -767,5 +770,216 @@ describe('TerminalView Resize State Machine and Output Governance', () => {
         resizeIpcCount: 1
       })
     )
+  })
+
+  type TerminalViewProps = Parameters<typeof TerminalView>[0]
+  type TerminalViewHarness = Omit<ReturnType<typeof render>, 'rerender'> & {
+    rafCallbacks: Map<number, FrameRequestCallback>
+    cancelRaf: ReturnType<typeof vi.fn>
+    rerender: (next?: Partial<TerminalViewProps>) => void
+    flushRaf: () => Promise<void>
+    settle: (ms?: number) => Promise<void>
+  }
+
+  const flushMicrotasks = async (): Promise<void> => {
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    })
+  }
+
+  const mountTerminalView = (
+    overrides: Partial<TerminalViewProps> = {},
+    options: { strict?: boolean } = {}
+  ): TerminalViewHarness => {
+    vi.useFakeTimers()
+    let nextRafId = 1
+    const rafCallbacks = new Map<number, FrameRequestCallback>()
+    const cancelRaf: ReturnType<typeof vi.fn> = vi.fn((id: number) => {
+      rafCallbacks.delete(id)
+    })
+    vi.stubGlobal(
+      'requestAnimationFrame',
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextRafId++
+        rafCallbacks.set(id, cb)
+        return id
+      })
+    )
+    vi.stubGlobal('cancelAnimationFrame', cancelRaf)
+
+    const props: TerminalViewProps = {
+      sessionId: 's1',
+      registerDataListener: vi.fn(() => () => undefined),
+      visible: true,
+      fontFamily: 'Consolas',
+      fontSize: 14,
+      resolvedTheme: defaultTheme,
+      ...overrides
+    }
+    const elementFor = (next: Partial<TerminalViewProps> = {}): React.JSX.Element => {
+      const terminal = <TerminalView {...props} {...next} />
+      return options.strict ? <StrictMode>{terminal}</StrictMode> : terminal
+    }
+
+    const view = render(elementFor())
+    const rerender = (next: Partial<TerminalViewProps> = {}): void => {
+      view.rerender(elementFor(next))
+    }
+    const flushRaf = async (): Promise<void> => {
+      const callbacks = Array.from(rafCallbacks.values())
+      rafCallbacks.clear()
+      await act(async () => {
+        for (const cb of callbacks) cb(0)
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    }
+    const settle = async (ms = 0): Promise<void> => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms)
+      })
+      await flushRaf()
+    }
+    return { ...view, rafCallbacks, cancelRaf, rerender, flushRaf, settle }
+  }
+
+  it('sends the initial resize for a new session after the previous session acknowledged the same size', async () => {
+    const view = mountTerminalView()
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s1', 80, 24)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(1)
+
+    view.rerender({ sessionId: 's2' })
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s2', 80, 24)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores a deferred resize success from the previous session after rerender', async () => {
+    const first = deferred<void>()
+    const second = deferred<void>()
+    fake.mocks.sessions.resize
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+    const view = mountTerminalView()
+
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s1', 80, 24)
+    view.rerender({ sessionId: 's2' })
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s2', 80, 24)
+
+    const term = mockInstances[1]!
+    term.cols = 100
+    term.rows = 30
+    act(() => {
+      resizeObserverCallback?.([], {} as ResizeObserver)
+    })
+    await view.settle(120)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      first.resolve()
+    })
+    await flushMicrotasks()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      second.resolve()
+    })
+    await flushMicrotasks()
+    expect(fake.mocks.sessions.resize).toHaveBeenLastCalledWith('s2', 100, 30)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(3)
+  })
+
+  it('ignores a deferred resize failure from the previous session without scheduling a retry', async () => {
+    const first = deferred<void>()
+    fake.mocks.sessions.resize.mockReturnValueOnce(first.promise)
+    const view = mountTerminalView()
+
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s1', 80, 24)
+    view.rerender({ sessionId: 's2' })
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s2', 80, 24)
+    await flushMicrotasks()
+
+    const term = mockInstances[1]!
+    term.cols = 100
+    term.rows = 30
+    await act(async () => {
+      first.reject(new Error('stale session failure'))
+    })
+    await flushMicrotasks()
+    await view.settle(600)
+
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(2)
+    expect(fake.mocks.sessions.resize).toHaveBeenLastCalledWith('s2', 80, 24)
+  })
+
+  it('cancels a stale animation frame from the previous session and coalesces queued fits', async () => {
+    const view = mountTerminalView()
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s1', 80, 24)
+
+    const firstTerm = mockInstances[0]!
+    firstTerm.cols = 90
+    firstTerm.rows = 30
+    view.rerender({ sessionId: 's1', fontSize: 15 })
+    expect(view.rafCallbacks.size).toBe(1)
+
+    view.rerender({ sessionId: 's2', fontSize: 15 })
+    expect(view.rafCallbacks.size).toBe(1)
+
+    const secondTerm = mockInstances[1]!
+    secondTerm.cols = 100
+    secondTerm.rows = 30
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s2', 100, 30)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(2)
+  })
+
+  it('stale canceled animation-frame callbacks cannot clear the newer session handle', async () => {
+    const view = mountTerminalView()
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s1', 80, 24)
+
+    view.rerender({ sessionId: 's1', fontSize: 15 })
+    expect(view.rafCallbacks.size).toBe(1)
+    const [staleId, staleCallback] = Array.from(view.rafCallbacks.entries())[0]!
+
+    view.rerender({ sessionId: 's2', fontSize: 15 })
+    expect(view.rafCallbacks.size).toBe(1)
+    const [newerId] = Array.from(view.rafCallbacks.keys())
+    expect(newerId).not.toBe(staleId)
+
+    act(() => {
+      staleCallback(0)
+    })
+
+    // The newer handle is still tracked, so a new immediate fit cancels it.
+    view.rerender({ sessionId: 's2', fontSize: 16 })
+    expect(view.cancelRaf).toHaveBeenCalledWith(newerId)
+    expect(view.rafCallbacks.has(newerId)).toBe(false)
+    expect(view.rafCallbacks.size).toBe(1)
+
+    const secondTerm = mockInstances[1]!
+    secondTerm.cols = 100
+    secondTerm.rows = 30
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s2', 100, 30)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts a single resize lifecycle under StrictMode effect re-mounts', async () => {
+    const view = mountTerminalView({}, { strict: true })
+    await view.flushRaf()
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledWith('s1', 80, 24)
+
+    await view.settle(200)
+    expect(fake.mocks.sessions.resize).toHaveBeenCalledTimes(1)
+    const activeTerm = mockInstances[mockInstances.length - 1]!
+    expect(activeTerm.dispose).not.toHaveBeenCalled()
   })
 })

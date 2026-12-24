@@ -1,18 +1,12 @@
 import styles from './monitoring.module.css'
 import { bindStyles } from '../../ui/class-names'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { formatBytes as formatSharedBytes } from '../../../../shared/format-bytes'
-import type { MonitorSnapshot } from '../../../../shared/types'
+import { useMonitorPolling, type MonitorNetSample } from './useMonitorPolling'
 
 const classes = bindStyles(styles)
 
-interface NetSample {
-  rx: number
-  tx: number
-}
-
-const NET_HISTORY = 36
 const CHART_W = 180
 const CHART_H = 72
 const LABEL_W = 28
@@ -93,7 +87,7 @@ function NetProbe({
 }: {
   rxBps: number | null
   txBps: number | null
-  history: NetSample[]
+  history: MonitorNetSample[]
 }): React.JSX.Element {
   const { t } = useTranslation()
 
@@ -196,80 +190,11 @@ export function MonitorPanel({
   connected: boolean
 }): React.JSX.Element {
   const { t } = useTranslation()
-  const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [netHistory, setNetHistory] = useState<NetSample[]>([])
-  const activeSessionRef = useRef(activeSessionId)
-  const connectedRef = useRef(connected)
-  const previousSessionRef = useRef<string | null>(null)
-  // Incremented when the monitored session identity changes; a subscription
-  // created for an older activation must not apply its late events.
-  const generationRef = useRef(0)
-
-  useEffect(() => {
-    activeSessionRef.current = activeSessionId
-    connectedRef.current = connected
-    if (previousSessionRef.current !== activeSessionId) {
-      previousSessionRef.current = activeSessionId
-      generationRef.current += 1
-    }
-    // Clear immediately on any session switch or disconnect so the previous
-    // host's title/metrics/graph can never bleed into the new activation.
-    setSnapshot(null)
-    setError(null)
-    setNetHistory([])
-  }, [activeSessionId, connected])
-
-  useEffect(() => {
-    const monitor = window.api.monitor
-    if (!monitor) return
-    const generation = generationRef.current
-    return monitor.onUpdate((event) => {
-      // Drop frames from a previous activation (or a disconnected session)
-      // that arrive during the debounce before the new session is active.
-      if (
-        generationRef.current !== generation ||
-        !connectedRef.current ||
-        event.sessionId !== activeSessionRef.current
-      ) {
-        return
-      }
-      setSnapshot(event.snapshot)
-      setError(event.error ?? null)
-      if (!event.snapshot) {
-        setNetHistory([])
-        return
-      }
-      const { netRxBps, netTxBps } = event.snapshot
-      if (
-        netRxBps !== null &&
-        netTxBps !== null &&
-        Number.isFinite(netRxBps) &&
-        Number.isFinite(netTxBps)
-      ) {
-        setNetHistory((prev) => {
-          const next = [...prev, { rx: netRxBps, tx: netTxBps }]
-          return next.length > NET_HISTORY ? next.slice(-NET_HISTORY) : next
-        })
-      }
-    })
-  }, [activeSessionId])
-
-  useEffect(() => {
-    const monitor = window.api.monitor
-    if (!monitor) return
-    if (activeSessionId && connected) {
-      const timer = window.setTimeout(() => {
-        void monitor.setActive(activeSessionId, activeSessionTitle ?? '')
-      }, 400)
-      return () => {
-        window.clearTimeout(timer)
-        void monitor.setActive(null)
-      }
-    }
-    void monitor.setActive(null)
-    return undefined
-  }, [activeSessionId, activeSessionTitle, connected])
+  const { snapshot, error, netHistory } = useMonitorPolling({
+    activeSessionId,
+    activeSessionTitle,
+    connected
+  })
 
   const showLive = Boolean(activeSessionId && connected)
   const hostLabel = snapshot?.title || activeSessionTitle || '—'

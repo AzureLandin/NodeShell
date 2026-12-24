@@ -776,8 +776,11 @@ func TestTransferManagerRetryDeduplicatesNonTerminalStates(t *testing.T) {
 				state:     state,
 				createdAt: 2,
 			}
+			tm.mu.Lock()
 			tm.tasks[source.id] = source
+			tm.recordCompletedLocked(source)
 			tm.tasks[active.id] = active
+			tm.mu.Unlock()
 
 			id, err := tm.Retry(source.id)
 			if err != nil {

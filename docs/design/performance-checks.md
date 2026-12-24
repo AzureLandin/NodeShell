@@ -92,10 +92,12 @@ go test -run '^$' -bench '^BenchmarkUploadDownloadLargeFile$' -benchmem -count=3
 - 检查：切换后原会话内容保留且不串流，窗口缩放后终端尺寸正确、无重复重建或明显闪烁，后台输出继续并可切换回来查看，输入延迟和滚动仍正常。
 - 如设置 `NODESHELL_TERMINAL_METRICS=1`，只用于本地诊断：Go batcher 在 Close/Discard 时向 stderr 打一行计数/耗时（不含终端正文），不是稳定公共接口，也不应作为常规发布配置。可人工观察活动监视器/任务管理器中的 CPU 与响应情况，并记录现象和数值。
 
-### 4.3 文件编辑器懒加载
+### 4.3 懒加载边界：SFTP 编辑器与 Agent Markdown
 
-- SFTP 文本编辑器通过动态 `import()` 从 SFTP 面板拆出（`SftpPanel.tsx`），首次打开文件前不应初始化 CodeMirror；在可观察资源/分块加载的构建中确认编辑器分块只在首次打开编辑时加载。
-- 验证：仅浏览目录不触发编辑器加载；第一次打开文本文件后编辑器正常显示与编辑，后续打开复用已加载模块；关闭弹窗后重新打开无重复视图或残留监听，大文件/长行打开不冻结主界面。若无法在原生 WebView 中观察分块请求，应明确记录这一限制，不要仅凭 jsdom 测试标记原生懒加载通过。
+- **SFTP 文本编辑器**：`SftpPanel.tsx` 通过动态 `import()` + `lazy()` 拆出 `SftpTextEditorModal`，并置于 `Suspense` 中；仅浏览目录或选中文件不应触发加载。首次打开可编辑文本文件后才加载编辑器分块。
+- **Agent Markdown**：`LazyAgentMarkdown.tsx` 在首条 assistant 回复出现前不加载 `AgentMarkdown`；加载进行中或失败时回退为转义后的纯文本（不解析 Markdown、不生成 HTML DOM）。分块加载失败后清除失败记录，组件重新挂载或后续回复可再次尝试加载，成功后替换为已加载的 Markdown 组件并复用到后续回复；历史回复不应因无关流式增量而重复渲染。
+- 上述动态分块属于初始加载之外的资源，不应计入初始构建预算，但会计入完整可达 JS 预算（见第 5 节）。
+- 原生 WebView 验收：在能观察资源/分块加载的构建中确认分块只在首次需要时请求，且浏览器网络/DevTools 或等效方式能看到对应文件请求。验证首次打开、加载中、失败后恢复及后续复用；关闭弹窗/重新打开无重复视图或残留监听，大文件或长行不冻结主界面。若无法在原生 WebView 中观察分块请求，应明确记录这一限制，不要仅凭 jsdom 测试标记原生懒加载通过；jsdom 覆盖见 `tests/ui/sftp-lazy-editor.test.tsx` 和 `tests/ui/agent-log-lazy.test.tsx`。
 
 ### 4.4 后台空闲与内存回落
 
@@ -107,3 +109,26 @@ go test -run '^$' -bench '^BenchmarkUploadDownloadLargeFile$' -benchmem -count=3
 
 - 使用受控本机/内网 SFTP 服务传输大文件（例如数百 MB 至 1GB）及多文件队列，覆盖跨会话队列、同一会话串行上限、全局并发上限、取消与重试；传输期间切换标签、打开/关闭 SFTP 面板和弹窗。
 - 记录文件大小、总耗时、平均吞吐、峰值 RSS、失败/取消行为和最终校验（大小及可用时的哈希一致）；检查进度不倒退、取消后任务停在合理终态、重试生成新任务且旧任务不复活、UI 无长时间冻结、内存不随分块无限增长。不要通过公网服务执行该验收。
+
+## 5. 前端构建体积预算检查
+
+脚本 `scripts/check-bundle.mjs` 只依据 Vite 清单与构建产物文件大小检查 JS 预算，不代表运行时性能，也不衡量 Go 二进制、安装包、CSS 或其他非 JS 资源。
+
+1. 构建带 Vite manifest 的前端（平时 `build:wails` 不生成 manifest）：
+
+```sh
+npm run build:wails -- --manifest
+node scripts/check-bundle.mjs
+```
+
+2. 脚本读取 `frontend/dist/.vite/manifest.json`，入口为 `index.html` 的 entry chunk（无该入口时回退到所有 `isEntry` chunk）：
+   - **初始预算**：仅沿 `imports` 递归收集静态可达 JS 文件，比较总字节数不超过 `BUNDLE_BUDGET_BYTES = 1,350,000`（1.35 MB，十进制；与脚本输出单位一致）。动态 `import()`、CSS 与 `assets` 不计入。
+   - **完整可达图预算**：同时沿 `imports` 与 `dynamicImports` 递归收集，比较总字节数不超过 `TOTAL_BUNDLE_BUDGET_BYTES = 2,650,000`（2.65 MB，十进制）。包含懒加载编辑器和 Markdown 分块，但同样只统计 JS，不含 CSS 或整个打包目录。
+   - 两个预算是按解析后的实际文件路径去重的文件大小之和：同一文件被多个 manifest 键/别名引用只计一次，传递依赖与循环只计一次。缺失 manifest、入口、被引用的 manifest 分块或对应构建文件时失败；两项预算任一超出一字节即失败。
+3. 预算常量以 `scripts/check-bundle.mjs` 为准，并由 `tests/contracts/bundle-size.test.ts` 锁定边界与语义；修改预算时同步更新该测试与本节。CI 在 `go vet` / `go test` 前执行上述两条命令，并在嵌入前删除 `frontend/dist/.vite`，避免 manifest 进入打包产物。定向验证：
+
+```sh
+npm test -- tests/contracts/bundle-size.test.ts
+```
+
+修改文档或预算时先核对 `scripts/check-bundle.mjs` 中的当前常量与 `tests/README.md` 的描述，避免残留旧预算数字或把动态分块误算入初始加载。
