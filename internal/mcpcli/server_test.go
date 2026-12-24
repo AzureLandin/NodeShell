@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -57,10 +59,9 @@ func (b *syncBuffer) Len() int {
 	return b.buf.Len()
 }
 
-// runServer feeds input (newline-delimited JSON) to a Server and returns the
-// raw stdout and stderr. Stdin stays open until every id-bearing request has a
-// response: closing earlier races the EOF→cancel-in-flight path and can drop
-// the last tools/call (see TestRunMCPHandshake flake under go test ./...).
+const initializeRequest = `{"jsonrpc":"2.0","id":"init","method":"initialize"}`
+
+// runServer keeps stdin open until the expected responses arrive.
 func runServer(t *testing.T, rt *Runtime, input string) (out, errOut string) {
 	t.Helper()
 	var outBuf, errBuf syncBuffer
@@ -98,8 +99,14 @@ func runServer(t *testing.T, rt *Runtime, input string) (out, errOut string) {
 	return outBuf.String(), errBuf.String()
 }
 
-// countRPCRequests counts JSON-RPC lines that expect a response (have a
-// non-null id). Notifications and unparseable lines are ignored.
+func runInitializedServer(t *testing.T, rt *Runtime, input string) (string, string) {
+	t.Helper()
+	out, errOut := runServer(t, rt, initializeRequest+"\n"+input)
+	_, out, _ = strings.Cut(out, "\n")
+	return out, errOut
+}
+
+// countRPCRequests counts JSON-RPC lines that expect a response (have an id). Notifications and unparseable lines are ignored.
 func countRPCRequests(input string) int {
 	n := 0
 	for _, line := range strings.Split(input, "\n") {
@@ -113,7 +120,7 @@ func countRPCRequests(input string) int {
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
 			continue
 		}
-		if len(msg.ID) > 0 && string(msg.ID) != "null" {
+		if len(msg.ID) > 0 {
 			n++
 		}
 	}
@@ -156,7 +163,10 @@ func newMCPSession(t *testing.T, rt *Runtime) *mcpSession {
 	})
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(context.Background(), inR) }()
-	return &mcpSession{t: t, inW: inW, outR: bufio.NewReader(outR), outW: outW, done: done}
+	ms := &mcpSession{t: t, inW: inW, outR: bufio.NewReader(outR), outW: outW, done: done}
+	resultOf(t, ms.send(initializeRequest))
+	ms.n = 0
+	return ms
 }
 
 // send writes one request and reads its response.
@@ -307,7 +317,7 @@ func TestServeInitializeSupportedVersionAccepted(t *testing.T) {
 
 func TestServeToolsList(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
-	out, errOut := runServer(t, rt, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`+"\n")
+	out, errOut := runInitializedServer(t, rt, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`+"\n")
 	if errOut != "" {
 		t.Fatalf("stderr = %q, want clean", errOut)
 	}
@@ -336,7 +346,7 @@ func TestServeToolsList(t *testing.T) {
 
 func TestServeToolsCallListHosts(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
-	out, _ := runServer(t, rt, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}`+"\n")
+	out, _ := runInitializedServer(t, rt, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}`+"\n")
 	r := resultOf(t, decodeLines(t, out)[0])
 	if isErr, ok := r["isError"]; ok && isErr == true {
 		t.Fatalf("list_hosts must not be an error result: %v", r)
@@ -394,7 +404,7 @@ func TestServeToolsCallConnectAndRun(t *testing.T) {
 
 func TestServeToolsCallValidationError(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
-	out, _ := runServer(t, rt, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"connect_host","arguments":{}}}`+"\n")
+	out, _ := runInitializedServer(t, rt, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"connect_host","arguments":{}}}`+"\n")
 	r := resultOf(t, decodeLines(t, out)[0])
 	if r["isError"] != true {
 		t.Fatalf("missing required argument must be a tool error result: %v", r)
@@ -407,7 +417,7 @@ func TestServeToolsCallValidationError(t *testing.T) {
 
 func TestServeToolsCallSessionNotFound(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
-	out, _ := runServer(t, rt, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"missing","command":"ls"}}}`+"\n")
+	out, _ := runInitializedServer(t, rt, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"missing","command":"ls"}}}`+"\n")
 	r := resultOf(t, decodeLines(t, out)[0])
 	if r["isError"] != true {
 		t.Fatalf("run_command on a missing session must be a tool error result: %v", r)
@@ -419,7 +429,7 @@ func TestServeToolsCallSessionNotFound(t *testing.T) {
 
 func TestServeToolsCallUnknownTool(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
-	out, _ := runServer(t, rt, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}`+"\n")
+	out, _ := runInitializedServer(t, rt, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}`+"\n")
 	code, msg := errCode(t, decodeLines(t, out)[0])
 	if code != -32602 || msg != "Unknown tool: nope" {
 		t.Fatalf("error = %d %q, want -32602 Unknown tool: nope", code, msg)
@@ -429,7 +439,7 @@ func TestServeToolsCallUnknownTool(t *testing.T) {
 func TestServeToolsCallInvalidParams(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
 	// arguments as a string instead of an object.
-	out, _ := runServer(t, rt, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_hosts","arguments":"nope"}}`+"\n")
+	out, _ := runInitializedServer(t, rt, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_hosts","arguments":"nope"}}`+"\n")
 	if code, _ := errCode(t, decodeLines(t, out)[0]); code != -32602 {
 		t.Fatalf("code = %d, want -32602", code)
 	}
@@ -511,8 +521,8 @@ func TestServeIdKinds(t *testing.T) {
 	if msgs[1]["id"] != "str-id" {
 		t.Fatalf("string id = %v", msgs[1]["id"])
 	}
-	if msgs[2]["id"] != nil {
-		t.Fatalf("null id = %v, want null", msgs[2]["id"])
+	if code, _ := errCode(t, msgs[2]); msgs[2]["id"] != nil || code != -32600 {
+		t.Fatalf("null id response = %v", msgs[2])
 	}
 }
 
@@ -552,9 +562,15 @@ func TestServeEOFShutdown(t *testing.T) {
 
 func TestServeFinalLineWithoutNewline(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, newFakeManager(), &fakeSFTP{}, nil)
-	out, _ := runServer(t, rt, `{"jsonrpc":"2.0","id":16,"method":"ping"}`) // no trailing \n
-	if len(decodeLines(t, out)) != 1 {
-		t.Fatalf("responses = %v, want the final line processed", out)
+	var out bytes.Buffer
+	s := NewServer(rt, &out, io.Discard)
+	input := initializeRequest + "\n" + `{"jsonrpc":"2.0","id":16,"method":"ping"}`
+	if err := s.Serve(context.Background(), strings.NewReader(input)); err != nil {
+		t.Fatal(err)
+	}
+	msgs := decodeLines(t, out.String())
+	if len(msgs) != 2 || msgs[1]["id"] != float64(16) {
+		t.Fatalf("missing final ping: %s", &out)
 	}
 }
 
@@ -745,11 +761,15 @@ func TestRunDisposesSessions(t *testing.T) {
 		errCh <- Run(context.Background(), deps, inR, outW, io.Discard)
 		_ = outW.Close()
 	}()
-	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connect_host","arguments":{"hostId":"h1"}}}` + "\n"
+	input := initializeRequest + "\n" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connect_host","arguments":{"hostId":"h1"}}}` + "\n"
 	if _, err := io.WriteString(inW, input); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
-	line, err := bufio.NewReader(outR).ReadString('\n')
+	reader := bufio.NewReader(outR)
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	line, err := reader.ReadString('\n')
 	_ = inW.Close()
 	if err != nil {
 		t.Fatalf("read response: %v", err)
@@ -786,7 +806,7 @@ func TestServeOversizedLineDuringBusyCallPreservesError(t *testing.T) {
 	go func() { serveDone <- s.Serve(context.Background(), inR) }()
 
 	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"` + sid + `","command":"sleep 10"}}}` + "\n"
-	if _, err := io.WriteString(inW, req); err != nil {
+	if _, err := io.WriteString(inW, initializeRequest+"\n"+req); err != nil {
 		t.Fatalf("write call: %v", err)
 	}
 	<-m.execStart
@@ -910,6 +930,12 @@ func BenchmarkConcurrentToolsCalls(b *testing.B) {
 	}
 	batchPayload := reqBuilder.String()
 	br := bufio.NewReader(outR)
+	if _, err := io.WriteString(inW, initializeRequest+"\n"); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := br.ReadBytes('\n'); err != nil {
+		b.Fatal(err)
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -929,4 +955,353 @@ func BenchmarkConcurrentToolsCalls(b *testing.B) {
 		b.Fatalf("Serve: %v", err)
 	}
 	_ = outW.Close()
+}
+
+func toolRunRequest(id int, session, command string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":%q,"command":%q}}}`, id, session, command)
+}
+
+func TestServeConcurrencyLimitsKeepPingAndCancelResponsive(t *testing.T) {
+	started, cancelled := make(chan string, 4), make(chan string, 4)
+	m := &gateManager{fakeManager: newFakeManager(), onExec: func(_ string, ctx context.Context, cmd string) {
+		started <- cmd
+		<-ctx.Done()
+		cancelled <- cmd
+	}}
+	rt := New(Deps{GuestSessions: true, Manager: m})
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = outR.Close(); _ = outW.Close() })
+	s := NewServerWithLimits(rt, outW, io.Discard, ServerLimits{MaxConcurrentCalls: 2, MaxSessionConcurrentCalls: 1})
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background(), inR) }()
+	ms := &mcpSession{t: t, inW: inW, outR: bufio.NewReader(outR), outW: outW, done: done}
+	resultOf(t, ms.send(initializeRequest))
+	waitStarted := func(want string) {
+		t.Helper()
+		select {
+		case got := <-started:
+			if got != want {
+				t.Fatalf("worker started: %q, want %q", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("worker did not start")
+		}
+	}
+	assertLimit := func(msg map[string]any, word string) {
+		t.Helper()
+		r := msg["result"].(map[string]any)
+		if r["isError"] != true || !strings.Contains(toolText(t, r), "UNKNOWN: "+word) {
+			t.Fatalf("limit result: %v", msg)
+		}
+	}
+	ms.sendNotification(toolRunRequest(1, "s1", "first"))
+	waitStarted("first")
+	assertLimit(ms.send(toolRunRequest(2, "s1", "rejected-session")), "Session")
+	ms.sendNotification(toolRunRequest(3, "s2", "second"))
+	waitStarted("second")
+	assertLimit(ms.send(toolRunRequest(4, "s3", "rejected-global")), "Global")
+	ms.sendNotification(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
+	if pong := ms.send(`{"jsonrpc":"2.0","id":5,"method":"ping"}`); pong["id"] != float64(5) {
+		t.Fatalf("not a ping reply: %v", pong)
+	}
+	select {
+	case name := <-cancelled:
+		if name != "first" {
+			t.Fatal(name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation was blocked by concurrency limits")
+	}
+	if err := ms.close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(started) != 0 {
+		t.Fatal("over-limit calls started workers")
+	}
+}
+
+type pausedWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	exited  chan struct{}
+}
+
+func (w *pausedWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"id":"init"`)) {
+		return len(p), nil
+	}
+	close(w.entered)
+	<-w.release
+	close(w.exited)
+	return len(p), nil
+}
+
+type deadlineFileWriter struct {
+	*os.File
+	entered chan struct{}
+	exited  chan struct{}
+}
+
+func (w *deadlineFileWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"id":"init"`)) {
+		return len(p), nil
+	}
+	close(w.entered)
+	defer close(w.exited)
+	return w.File.Write(p)
+}
+
+func TestServeBlockedStdoutCancelsAndDrainsBudget(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		t.Run(fmt.Sprint("deadline=", deadline), func(t *testing.T) {
+			entered, exited := make(chan struct{}), make(chan struct{})
+			var writer io.Writer
+			var release func()
+			if deadline {
+				r, w, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+				writer = &deadlineFileWriter{File: w, entered: entered, exited: exited}
+			} else {
+				gate := make(chan struct{})
+				var once sync.Once
+				release = func() { once.Do(func() { close(gate) }) }
+				t.Cleanup(release)
+				writer = &pausedWriter{entered: entered, exited: exited, release: gate}
+			}
+			inR, inW := io.Pipe()
+			t.Cleanup(func() { _ = inW.Close(); _ = inR.Close() })
+			m := newFakeManager()
+			m.execOut = strings.Repeat("z", 256<<10)
+			rt := newTestRuntime(2, time.Minute, m, nil, nil)
+			id := connectOK(t, rt, "h1")
+			s := NewServerWithLimits(rt, writer, io.Discard, ServerLimits{ResponseQueueSize: 1, ResponseBudgetBytes: 300 << 10})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.Serve(ctx, inR) }()
+			if _, err := io.WriteString(inW, initializeRequest+"\n"+toolRunRequest(1, id, "large")+"\n"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("stdout did not block")
+			}
+			// The second large result cannot be encoded/queued while the
+			// blocked write owns almost the entire response budget.
+			for _, line := range []string{toolRunRequest(2, id, "other"), `{"jsonrpc":"2.0","id":3,"method":"ping"}`, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`} {
+				if _, err := io.WriteString(inW, line+"\n"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Serve blocked behind stdout")
+			}
+			if !deadline {
+				release()
+			}
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+				t.Fatal("output writer did not exit")
+			}
+			timer := time.After(time.Second)
+			for {
+				s.responseBudget.mu.Lock()
+				used := s.responseBudget.used
+				s.responseBudget.mu.Unlock()
+				if used == 0 {
+					break
+				}
+				select {
+				case <-timer:
+					t.Fatalf("budget leaked: %d", used)
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+	}
+}
+
+func TestServeOversizedEscapedResponseReturnsCodedError(t *testing.T) {
+	m := newFakeManager()
+	m.execOut = strings.Repeat("<", 256)
+	rt := newTestRuntime(2, time.Minute, m, nil, nil)
+	id := connectOK(t, rt, "h1")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = outR.Close(); _ = outW.Close() })
+	s := NewServerWithLimits(rt, outW, io.Discard, ServerLimits{MaxResponseBytes: 1024})
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background(), inR) }()
+	ms := &mcpSession{t: t, inW: inW, outR: bufio.NewReader(outR), outW: outW, done: done}
+	resultOf(t, ms.send(initializeRequest))
+	reply := ms.send(toolRunRequest(1, id, "will be too big"))
+	result := reply["result"].(map[string]any)
+	if result["isError"] != true || !strings.Contains(toolText(t, result), "UNKNOWN: response exceeds") {
+		t.Fatalf("oversized reply: %v", reply)
+	}
+	if pong := ms.send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`); pong["id"] != float64(2) {
+		t.Fatalf("bad ping: %v", pong)
+	}
+	if err := ms.close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeRequiresInitializeBeforeTools(t *testing.T) {
+	rt := newTestRuntime(2, time.Minute, newFakeManager(), nil, nil)
+	out, _ := runServer(t, rt, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_hosts"}}`,
+		initializeRequest,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/list"}`,
+	}, "\n")+"\n")
+	msgs := decodeLines(t, out)
+	if len(msgs) != 5 {
+		t.Fatalf("responses = %v", msgs)
+	}
+	resultOf(t, msgs[0])
+	for _, msg := range msgs[1:3] {
+		if code, _ := errCode(t, msg); code != -32002 {
+			t.Fatalf("pre-initialize response = %v", msg)
+		}
+	}
+	resultOf(t, msgs[3])
+	if tools := resultOf(t, msgs[4])["tools"].([]any); len(tools) != 14 {
+		t.Fatalf("initialized tools = %v", tools)
+	}
+}
+
+func TestServeRejectsInvalidIDs(t *testing.T) {
+	rt := newTestRuntime(2, time.Minute, newFakeManager(), nil, nil)
+	var input strings.Builder
+	ids := []string{"null", "true", "false", "[]", "{}", "1e309"}
+	for _, id := range ids {
+		fmt.Fprintf(&input, `{"jsonrpc":"2.0","id":%s,"method":"ping"}`+"\n", id)
+	}
+	out, _ := runServer(t, rt, input.String())
+	msgs := decodeLines(t, out)
+	if len(msgs) != len(ids) {
+		t.Fatalf("responses = %v", msgs)
+	}
+	for i, msg := range msgs {
+		if code, _ := errCode(t, msg); msg["id"] != nil || code != -32600 {
+			t.Fatalf("id %s response = %v", ids[i], msg)
+		}
+	}
+}
+
+func TestServeCanonicalIDsForCancellationAndDuplicates(t *testing.T) {
+	for _, pair := range [][2]string{{`"a"`, `"\u0061"`}, {`12300`, `123.0e+2`}, {`-0`, `0.00`}} {
+		t.Run(pair[0], func(t *testing.T) {
+			started, cancelled := make(chan struct{}, 1), make(chan struct{}, 1)
+			m := &gateManager{fakeManager: newFakeManager(), onExec: func(_ string, ctx context.Context, _ string) {
+				started <- struct{}{}
+				<-ctx.Done()
+				cancelled <- struct{}{}
+			}}
+			rt := New(Deps{GuestSessions: true, Manager: m})
+			ms := newMCPSession(t, rt)
+			call := func(id string) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"run_command","arguments":{"sessionId":"sid","command":"wait"}}}`, id)
+			}
+			ms.sendNotification(call(pair[0]))
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("exec never started")
+			}
+			ms.sendNotification(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":null}}`)
+			r := resultOf(t, ms.send(call(pair[1])))
+			if r["isError"] != true || !strings.Contains(toolText(t, r), "already in flight") {
+				t.Fatalf("equivalent ID was accepted: %v", r)
+			}
+			ms.sendNotification(fmt.Sprintf(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":%s}}`, pair[1]))
+			select {
+			case <-cancelled:
+			case <-time.After(time.Second):
+				t.Fatal("equivalent ID did not cancel exec")
+			}
+			if err := ms.close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if rpcIDKey(json.RawMessage(`9007199254740992`)) == rpcIDKey(json.RawMessage(`9007199254740993`)) {
+		t.Fatal("distinct large integer IDs collided")
+	}
+}
+
+func TestServePreservesInt64ToolArguments(t *testing.T) {
+	m := newFakeManager()
+	rt := newTestRuntime(2, time.Minute, m, nil, nil)
+	sid := connectOK(t, rt, "h1")
+	ms := newMCPSession(t, rt)
+	request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"job_status","arguments":{"sessionId":%q,"jobId":"job-abcdef-1234","offset":9223372036854775807}}}`, sid)
+	if r := resultOf(t, ms.send(request)); r["isError"] == true {
+		t.Fatalf("job_status result = %v", r)
+	}
+	m.mu.Lock()
+	calls := append([]string(nil), m.execCmds...)
+	m.mu.Unlock()
+	if len(calls) != 1 || !strings.Contains(calls[0], "start=9223372036854775807;") {
+		t.Fatalf("offset did not reach exec intact: %v", calls)
+	}
+	if err := ms.close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeImmediateEOFDrainsFastCallAndCancelsSlowCall(t *testing.T) {
+	for _, newline := range []string{"", "\n"} {
+		rt := newTestRuntime(2, time.Minute, newFakeManager(), nil, nil)
+		var out bytes.Buffer
+		s := NewServer(rt, &out, io.Discard)
+		input := initializeRequest + "\n" + `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_hosts"}}` + newline
+		if err := s.Serve(context.Background(), strings.NewReader(input)); err != nil {
+			t.Fatal(err)
+		}
+		msgs := decodeLines(t, out.String())
+		if len(msgs) != 2 || msgs[1]["id"] != float64(2) {
+			t.Fatalf("EOF dropped fast tool response: %s", &out)
+		}
+		resultOf(t, msgs[1])
+	}
+
+	cancelled := make(chan struct{}, 1)
+	m := &gateManager{fakeManager: newFakeManager(), onExec: func(_ string, ctx context.Context, _ string) {
+		<-ctx.Done()
+		cancelled <- struct{}{}
+	}}
+	rt := New(Deps{GuestSessions: true, Manager: m})
+	var out bytes.Buffer
+	s := NewServer(rt, &out, io.Discard)
+	// The tool request is the unterminated payload carried on the EOF record.
+	input := initializeRequest + "\n" + toolRunRequest(2, "sid", "slow")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Serve(ctx, strings.NewReader(input)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("EOF did not cancel the final tool call")
+	}
+	if ctx.Err() != nil || len(decodeLines(t, out.String())) != 1 {
+		t.Fatalf("slow call exceeded the EOF grace period or returned a response: %s", &out)
+	}
 }

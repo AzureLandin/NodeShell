@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Menu, type MenuPositionerProps } from '@base-ui/react/menu'
+import { Menu } from '@base-ui/react/menu'
 import './ui.css'
 
 /**
@@ -10,101 +10,6 @@ import './ui.css'
  * scoped rules in `ui.css` target. Positioning, keyboard navigation,
  * dismissal, focus handling and close-on-select are Base UI's job.
  */
-
-/** Anchor accepted by Base UI's positioner (element, ref or virtual element). */
-export type MenuAnchor = MenuPositionerProps['anchor']
-
-export interface MenuRootProps {
-  /** Whether the menu is open. */
-  open: boolean
-  /** Called when Base UI asks to open or close the menu. */
-  onOpenChange: (open: boolean) => void
-  children: ReactNode
-}
-
-/** Groups the parts of a menu. Renders no element of its own. */
-export function MenuRoot({ open, onOpenChange, children }: MenuRootProps): React.JSX.Element {
-  return (
-    <Menu.Root open={open} onOpenChange={(next) => onOpenChange(next)}>
-      {children}
-    </Menu.Root>
-  )
-}
-
-export interface MenuTriggerProps {
-  /** Class name for the trigger button. */
-  className: string
-  children: ReactNode
-}
-
-/** Button that opens the menu it belongs to. */
-export function MenuTrigger({ className, children }: MenuTriggerProps): React.JSX.Element {
-  return (
-    <Menu.Trigger className={className} data-bui-menu-trigger="">
-      {children}
-    </Menu.Trigger>
-  )
-}
-
-export interface MenuSurfaceProps {
-  /** Class name of the popup element (the element carrying `role="menu"`). */
-  className: string
-  /** Class name of the element Base UI positions. */
-  positionerClassName?: string
-  /** Anchor to position against. Defaults to the menu trigger. */
-  anchor?: MenuAnchor
-  /** Preferred side of the anchor. */
-  side?: MenuPositionerProps['side']
-  /** Alignment relative to the anchor. */
-  align?: MenuPositionerProps['align']
-  /** Distance between the anchor and the popup, in pixels. */
-  sideOffset?: number
-  /** Extra offset along the alignment axis, in pixels. */
-  alignOffset?: number
-  /** Minimum distance kept between the popup and the collision boundary. */
-  collisionPadding?: MenuPositionerProps['collisionPadding']
-  /** Test id forwarded to the popup. */
-  testId?: string
-  children: ReactNode
-}
-
-/**
- * Portal + positioner + popup of a menu.
- *
- * The popup is the element that carries `role="menu"`, so the class names used
- * by the app keep pointing at the same surface as before.
- */
-export function MenuSurface({
-  className,
-  positionerClassName,
-  anchor,
-  side,
-  align,
-  sideOffset,
-  alignOffset,
-  collisionPadding,
-  testId,
-  children
-}: MenuSurfaceProps): React.JSX.Element {
-  return (
-    <Menu.Portal>
-      <Menu.Positioner
-        className={positionerClassName}
-        anchor={anchor}
-        side={side}
-        align={align}
-        sideOffset={sideOffset}
-        alignOffset={alignOffset}
-        collisionPadding={collisionPadding}
-        data-bui-menu-positioner=""
-      >
-        <Menu.Popup className={className} data-testid={testId} data-bui-menu-popup="">
-          {children}
-        </Menu.Popup>
-      </Menu.Positioner>
-    </Menu.Portal>
-  )
-}
 
 export interface MenuItemProps {
   /** Class name for the item. */

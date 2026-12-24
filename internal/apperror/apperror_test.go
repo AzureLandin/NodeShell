@@ -91,3 +91,22 @@ func TestFormatUnwrapsCodedError(t *testing.T) {
 		t.Fatalf("Format(%v) = %q, want %q", err, got, want)
 	}
 }
+
+func TestSafeCode(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "nil", err: nil, want: apperror.Unknown},
+		{name: "plain", err: errors.New("boom"), want: apperror.Unknown},
+		{name: "known", err: fakeCoded{code: apperror.PermissionDenied, message: "secret"}, want: apperror.PermissionDenied},
+		{name: "unknown code", err: fakeCoded{code: "EVIL:INJECTED", message: "secret"}, want: apperror.Unknown},
+		{name: "wrapped known", err: fmt.Errorf("load: %w", &hosts.Error{Code: apperror.ConfigReadFailed, Message: "secret"}), want: apperror.ConfigReadFailed},
+	}
+	for _, tt := range tests {
+		if got := apperror.SafeCode(tt.err); got != tt.want {
+			t.Errorf("%s: SafeCode(%v) = %q, want %q", tt.name, tt.err, got, tt.want)
+		}
+	}
+}

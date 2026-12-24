@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from '../../src/renderer/src/App'
 import { emitSessionEvent, installFakeApi, renderWithI18n, type FakeApi } from '../support/helpers'
@@ -652,5 +652,69 @@ describe('Session Terminal Persistence', () => {
     expect(await screen.findByRole('button', { name: 'Reconnect' })).toBeInTheDocument()
     expect(termA.dispose).not.toHaveBeenCalled()
     expect(mockInstances.length).toBe(1)
+  })
+
+  it('issues a single disconnect for a rapid double click on the close button', async () => {
+    const fake = await renderApp([makeHost({ name: 'Alpha' })])
+    fake.mocks.sessions.connect.mockResolvedValue({ sessionId: 's1' })
+    let finishClose!: () => void
+    fake.mocks.sessions.disconnect.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishClose = resolve
+        })
+    )
+    const user = userEvent.setup()
+    await connectHost(user, 'Alpha')
+
+    const close = screen.getByRole('button', { name: 'Close Alpha' })
+    fireEvent.click(close)
+    fireEvent.click(close)
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
+
+    await act(async () => finishClose())
+    await waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Alpha' })).not.toBeInTheDocument()
+    )
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
+    expect(fake.mocks.sessions.cancelConnect).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late session:error for an already removed session', async () => {
+    const fake = await renderApp([makeHost({ name: 'Alpha' })])
+    fake.mocks.sessions.connect.mockResolvedValue({ sessionId: 's1' })
+    const user = userEvent.setup()
+    await connectHost(user, 'Alpha')
+
+    await user.click(screen.getByRole('button', { name: 'Close Alpha' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Alpha' })).not.toBeInTheDocument()
+    )
+
+    act(() => {
+      emitSessionEvent(fake, 'error', {
+        sessionId: 's1',
+        error: { code: 'UNKNOWN', message: 'ghost error after close' }
+      })
+    })
+
+    expect(screen.queryByText('ghost error after close')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('still reports a session:error for the active session', async () => {
+    const fake = await renderApp([makeHost({ name: 'Alpha' })])
+    fake.mocks.sessions.connect.mockResolvedValue({ sessionId: 's1' })
+    const user = userEvent.setup()
+    await connectHost(user, 'Alpha')
+
+    act(() => {
+      emitSessionEvent(fake, 'error', {
+        sessionId: 's1',
+        error: { code: 'UNKNOWN', message: 'active session reset' }
+      })
+    })
+
+    expect(await screen.findByRole('status')).toHaveTextContent('active session reset')
   })
 })

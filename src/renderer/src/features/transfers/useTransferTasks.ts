@@ -1,284 +1,373 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { TransferState, TransferTask } from '../../../../shared/types'
+import type { TransferTask } from '../../../../shared/types'
+import {
+  appendProgressSample,
+  beginClearedSnapshot,
+  buildTransferTasks,
+  collectDismissableTaskIds,
+  countActiveTasks,
+  createClearedTaskState,
+  finishClearedSnapshot,
+  forgetClearedTask,
+  isClearedTask,
+  isTerminalState,
+  mergeTask,
+  rememberClearedTask,
+  type ClearedTaskState,
+  type ProgressSample,
+  type TransferActionError,
+  type TransferTaskWithMetrics
+} from './transfer-model'
 
-export interface TransferMetrics {
-  speed: number // bytes/sec
-  eta: number | null // seconds remaining or null
-}
+/** Stable re-exports: existing imports keep coming from the hook module. */
+export {
+  CLEARED_TOMBSTONE_LIMIT,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  type TransferActionError,
+  type TransferMetrics,
+  type TransferTaskWithMetrics
+} from './transfer-model'
 
-export type TransferTaskWithMetrics = TransferTask & TransferMetrics
-
-interface ProgressSample {
-  timestamp: number
-  transferred: number
-}
-
-const SPEED_WINDOW_MS = 2500
-const SUCCEEDED_DISMISS_MS = 8000
-const CANCELLED_DISMISS_MS = 12000
-const FAILED_DISMISS_MS = 30000
-
-const STATE_RANK: Record<TransferState, number> = {
-  queued: 1,
-  running: 2,
-  finalizing: 3,
-  succeeded: 4,
-  failed: 4,
-  cancelled: 4
-}
-
-const isTerminalState = (state: TransferState): boolean =>
-  state === 'succeeded' || state === 'failed' || state === 'cancelled'
-
-export function formatBytes(bytes: number): string {
-  if (bytes <= 0 || !Number.isFinite(bytes)) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-  const val = bytes / Math.pow(1024, i)
-  return `${val >= 10 || i === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[i]}`
-}
-
-export function formatSpeed(bps: number): string {
-  if (bps <= 0 || !Number.isFinite(bps)) return '0 B/s'
-  return `${formatBytes(bps)}/s`
-}
-
-export function formatEta(seconds: number | null, isFinalizing = false): string {
-  if (isFinalizing) return 'finalizing'
-  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return 'calculating'
-  if (seconds <= 1) return 'almostDone'
-  if (seconds < 60) return `${Math.ceil(seconds)}s`
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.ceil(seconds % 60)
-  return `${mins}m ${secs}s`
-}
-
-export function useTransferTasks(isPaused = false): {
+export function useTransferTasks(
+  isPaused = false,
+  onError?: (action: TransferActionError, error: unknown) => void
+): {
   tasks: TransferTaskWithMetrics[]
   activeCount: number
   cancellingIds: Set<string>
+  retryingIds: Set<string>
   cancel: (taskId: string) => Promise<void>
   retry: (taskId: string) => Promise<string | undefined>
   clear: (taskId: string) => Promise<void>
   clearCompleted: () => Promise<void>
 } {
-  const [tasksMap, setTasksMap] = useState<Map<string, TransferTask>>(new Map())
-  const [cancellingIds, setCancellingIds] = useState<Set<string>>(new Set())
+  const [tasksMap, setTasksMap] = useState<Map<string, TransferTask>>(() => new Map())
+  const [cancellingIds, setCancellingIds] = useState<Set<string>>(() => new Set())
+  const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set())
 
   // Samples for calculating speed and ETA
   const samplesRef = useRef<Map<string, ProgressSample[]>>(new Map())
+  const tasksRef = useRef(tasksMap)
+  const retryingRef = useRef<Set<string>>(new Set())
+  const cancellingRef = useRef<Map<string, symbol>>(new Map())
+  // Task IDs removed locally (manual clear or auto-dismiss) must not be
+  // resurrected by a slower initial snapshot or late task event. Late-event
+  // tombstones are bounded FIFO; while a snapshot is in flight the pending set
+  // retains every cleared ID without eviction until the snapshot settles.
+  const clearedRef = useRef<ClearedTaskState>(createClearedTaskState())
+  const snapshotRequestRef = useRef(0)
+  const snapshotFailedRef = useRef(false)
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
+  const lifetime = useRef(0)
 
-  // Load initial tasks snapshot
   useEffect(() => {
-    let unmounted = false
-    void window.api.transfer.getTasks().then((list) => {
-      if (unmounted) return
-      setTasksMap(new Map(list.map((t) => [t.taskId, t])))
-    })
+    lifetime.current += 1
+    const samples = samplesRef.current
+    const retrying = retryingRef.current
+    const cancelling = cancellingRef.current
     return () => {
-      unmounted = true
+      lifetime.current += 1
+      samples.clear()
+      retrying.clear()
+      cancelling.clear()
     }
   }, [])
+
+  const updateTasks = useCallback(
+    (transform: (prev: Map<string, TransferTask>) => Map<string, TransferTask>) => {
+      const prev = tasksRef.current
+      const next = transform(prev)
+      if (next === prev) return
+      tasksRef.current = next
+      setTasksMap(next)
+    },
+    []
+  )
+
+  const rememberClearedId = useCallback((taskId: string) => {
+    rememberClearedTask(clearedRef.current, taskId)
+  }, [])
+
+  const forgetClearedId = useCallback((taskId: string) => {
+    forgetClearedTask(clearedRef.current, taskId)
+  }, [])
+
+  const isClearedId = useCallback((taskId: string) => isClearedTask(clearedRef.current, taskId), [])
+
+  const clearCancellingState = useCallback((taskId: string) => {
+    setCancellingIds((prev) => {
+      if (!prev.has(taskId)) return prev
+      const next = new Set(prev)
+      next.delete(taskId)
+      return next
+    })
+  }, [])
+
+  const releaseCancellingId = useCallback(
+    (taskId: string) => {
+      cancellingRef.current.delete(taskId)
+      clearCancellingState(taskId)
+    },
+    [clearCancellingState]
+  )
+
+  const loadSnapshot = useCallback(() => {
+    const generation = lifetime.current
+    const requestId = ++snapshotRequestRef.current
+    snapshotFailedRef.current = false
+    beginClearedSnapshot(clearedRef.current)
+    void window.api.transfer
+      .getTasks()
+      .then((list) => {
+        if (generation !== lifetime.current || requestId !== snapshotRequestRef.current) return
+        const terminalIds: string[] = []
+        updateTasks((prev) => {
+          let next: Map<string, TransferTask> | null = null
+          for (const task of list) {
+            if (isClearedId(task.taskId)) continue
+            const existing = prev.get(task.taskId)
+            const merged = mergeTask(existing, task)
+            if (merged === existing) continue
+            if (!next) next = new Map(prev)
+            next.set(merged.taskId, merged)
+            if (isTerminalState(merged.state)) terminalIds.push(merged.taskId)
+          }
+          return next ?? prev
+        })
+        for (const taskId of terminalIds) {
+          samplesRef.current.delete(taskId)
+          releaseCancellingId(taskId)
+        }
+        finishClearedSnapshot(clearedRef.current)
+      })
+      .catch((error: unknown) => {
+        if (generation !== lifetime.current || requestId !== snapshotRequestRef.current) return
+        finishClearedSnapshot(clearedRef.current)
+        snapshotFailedRef.current = true
+        onErrorRef.current?.('load', error)
+      })
+  }, [isClearedId, releaseCancellingId, updateTasks])
+
+  // Load initial tasks snapshot.
+  useEffect(() => {
+    loadSnapshot()
+    const cleared = clearedRef.current
+    return () => {
+      snapshotRequestRef.current += 1
+      finishClearedSnapshot(cleared)
+    }
+  }, [loadSnapshot])
+
+  // A failed snapshot retries once on the next center open, never on a timer.
+  const wasPausedRef = useRef(isPaused)
+  useEffect(() => {
+    const wasPaused = wasPausedRef.current
+    wasPausedRef.current = isPaused
+    if (isPaused && !wasPaused && snapshotFailedRef.current) loadSnapshot()
+  }, [isPaused, loadSnapshot])
 
   // Subscribe to transfer events
   useEffect(() => {
     const unsub = window.api.transfer.onTask((incomingTask) => {
-      setTasksMap((prev) => {
-        let task = incomingTask
-        const existing = prev.get(task.taskId)
-        if (existing) {
-          // If already in terminal state, ignore non-terminal events for this taskId
-          if (isTerminalState(existing.state) && !isTerminalState(task.state)) {
-            return prev
-          }
-          // Prevent state rank drop (e.g. from finalizing/running back to queued)
-          if (STATE_RANK[task.state] < STATE_RANK[existing.state]) {
-            return prev
-          }
-          // Preserve monotonic progress if incoming has lower transferred under same state
-          if (task.state === existing.state && task.transferred < existing.transferred) {
-            task = { ...task, transferred: existing.transferred }
-          }
-          // Preserve finishedAt if incoming terminal event missed it
-          if (isTerminalState(task.state) && !task.finishedAt && existing.finishedAt) {
-            task = { ...task, finishedAt: existing.finishedAt }
-          }
-        }
+      if (isClearedId(incomingTask.taskId)) return
+      const existing = tasksRef.current.get(incomingTask.taskId)
+      const task = mergeTask(existing, incomingTask)
+      if (task === existing) return
+      updateTasks((prev) => {
         const next = new Map(prev)
         next.set(task.taskId, task)
         return next
       })
 
-      // Update samples for speed calculation
-      if (incomingTask.state === 'running' || incomingTask.state === 'finalizing') {
+      // Only accepted updates touch samples. A stale non-terminal event must
+      // not regrow a terminal task's buffer or keep pending cancel state alive.
+      if (task.state === 'running' || task.state === 'finalizing') {
         const now = Date.now()
-        const currentSamples = samplesRef.current.get(incomingTask.taskId) ?? []
-        const updated = [
-          ...currentSamples,
-          { timestamp: now, transferred: incomingTask.transferred }
-        ].filter((s) => now - s.timestamp <= SPEED_WINDOW_MS)
-        samplesRef.current.set(incomingTask.taskId, updated)
+        samplesRef.current.set(
+          task.taskId,
+          appendProgressSample(samplesRef.current.get(task.taskId), task.transferred, now)
+        )
       } else {
-        samplesRef.current.delete(incomingTask.taskId)
-        if (
-          incomingTask.state === 'cancelled' ||
-          incomingTask.state === 'succeeded' ||
-          incomingTask.state === 'failed'
-        ) {
-          setCancellingIds((prev) => {
-            if (!prev.has(incomingTask.taskId)) return prev
-            const next = new Set(prev)
-            next.delete(incomingTask.taskId)
-            return next
-          })
-        }
+        samplesRef.current.delete(task.taskId)
+        if (isTerminalState(task.state)) releaseCancellingId(task.taskId)
       }
     })
     return unsub
-  }, [])
+  }, [isClearedId, releaseCancellingId, updateTasks])
 
-  // Auto-dismiss finished tasks unless paused
+  // Auto-dismiss finished tasks unless paused. The timer intentionally does
+  // not depend on tasksMap: a busy transfer emitting frequent events must not
+  // starve dismissal of unrelated, already finished tasks.
   useEffect(() => {
     if (isPaused) return
 
     const interval = window.setInterval(() => {
-      const now = Date.now()
-      const toRemove: string[] = []
-
-      for (const task of tasksMap.values()) {
-        if (!task.finishedAt) continue
-        const elapsed = now - task.finishedAt
-        if (
-          (task.state === 'succeeded' && elapsed >= SUCCEEDED_DISMISS_MS) ||
-          (task.state === 'cancelled' && elapsed >= CANCELLED_DISMISS_MS) ||
-          (task.state === 'failed' && elapsed >= FAILED_DISMISS_MS)
-        ) {
-          toRemove.push(task.taskId)
-        }
+      const toRemove = collectDismissableTaskIds(tasksRef.current.values(), Date.now())
+      if (toRemove.length === 0) return
+      for (const id of toRemove) {
+        rememberClearedId(id)
+        samplesRef.current.delete(id)
+        releaseCancellingId(id)
       }
-
-      if (toRemove.length > 0) {
-        setTasksMap((prev) => {
-          const next = new Map(prev)
-          for (const id of toRemove) {
-            next.delete(id)
-            void window.api.transfer.clear(id).catch(() => undefined)
-          }
-          return next
-        })
+      updateTasks((prev) => {
+        const next = new Map(prev)
+        for (const id of toRemove) {
+          next.delete(id)
+        }
+        return next
+      })
+      // IPC is a side effect: keep it out of the state updater so StrictMode's
+      // double invocation cannot clear the same task twice.
+      for (const id of toRemove) {
+        void window.api.transfer.clear(id).catch(() => undefined)
       }
     }, 1000)
 
     return () => window.clearInterval(interval)
-  }, [isPaused, tasksMap])
+  }, [isPaused, releaseCancellingId, rememberClearedId, updateTasks])
 
-  const cancel = useCallback(async (taskId: string) => {
-    setCancellingIds((prev) => new Set(prev).add(taskId))
-    try {
-      await window.api.transfer.cancel(taskId)
-    } catch {
+  const cancel = useCallback(
+    async (taskId: string) => {
+      // Guard synchronously before the first await so rapid clicks share one IPC.
+      if (cancellingRef.current.has(taskId)) return
+      const guard = Symbol(taskId)
+      cancellingRef.current.set(taskId, guard)
+      const generation = lifetime.current
       setCancellingIds((prev) => {
-        const next = new Set(prev)
+        if (prev.has(taskId)) return prev
+        return new Set(prev).add(taskId)
+      })
+      try {
+        await window.api.transfer.cancel(taskId)
+      } catch (error) {
+        const owned = cancellingRef.current.get(taskId) === guard
+        if (owned) cancellingRef.current.delete(taskId)
+        if (generation !== lifetime.current) return
+        if (owned) clearCancellingState(taskId)
+        onErrorRef.current?.('cancel', error)
+      }
+    },
+    [clearCancellingState]
+  )
+
+  const retry = useCallback(async (taskId: string): Promise<string | undefined> => {
+    // Guard synchronously before the first await so rapid clicks share one IPC.
+    if (retryingRef.current.has(taskId)) return undefined
+    retryingRef.current.add(taskId)
+    setRetryingIds((prev) => {
+      if (prev.has(taskId)) return prev
+      return new Set(prev).add(taskId)
+    })
+    const generation = lifetime.current
+    try {
+      return await window.api.transfer.retry(taskId)
+    } catch (error) {
+      if (generation === lifetime.current) onErrorRef.current?.('retry', error)
+      return undefined
+    } finally {
+      retryingRef.current.delete(taskId)
+      if (generation === lifetime.current) {
+        setRetryingIds((prev) => {
+          if (!prev.has(taskId)) return prev
+          const next = new Set(prev)
+          next.delete(taskId)
+          return next
+        })
+      }
+    }
+  }, [])
+
+  const clear = useCallback(
+    async (taskId: string) => {
+      const generation = lifetime.current
+      const removed = tasksRef.current.get(taskId)
+      rememberClearedId(taskId)
+      samplesRef.current.delete(taskId)
+      releaseCancellingId(taskId)
+      updateTasks((prev) => {
+        if (!prev.has(taskId)) return prev
+        const next = new Map(prev)
         next.delete(taskId)
         return next
       })
-    }
-  }, [])
-
-  const retry = useCallback(async (taskId: string) => {
-    try {
-      const newId = await window.api.transfer.retry(taskId)
-      return newId
-    } catch {
-      return undefined
-    }
-  }, [])
-
-  const clear = useCallback(async (taskId: string) => {
-    setTasksMap((prev) => {
-      const next = new Map(prev)
-      next.delete(taskId)
-      return next
-    })
-    try {
-      await window.api.transfer.clear(taskId)
-    } catch {
-      // ignore
-    }
-  }, [])
+      try {
+        await window.api.transfer.clear(taskId)
+      } catch (error) {
+        if (generation !== lifetime.current) return
+        forgetClearedId(taskId)
+        if (removed) {
+          updateTasks((prev) => {
+            if (prev.has(taskId)) return prev
+            const next = new Map(prev)
+            next.set(taskId, removed)
+            return next
+          })
+        }
+        onErrorRef.current?.('clear', error)
+      }
+    },
+    [forgetClearedId, releaseCancellingId, rememberClearedId, updateTasks]
+  )
 
   const clearCompleted = useCallback(async () => {
-    setTasksMap((prev) => {
+    const generation = lifetime.current
+    const removed = new Map<string, TransferTask>()
+    for (const [id, task] of tasksRef.current) {
+      if (isTerminalState(task.state)) {
+        removed.set(id, task)
+        rememberClearedId(id)
+        samplesRef.current.delete(id)
+        releaseCancellingId(id)
+      }
+    }
+    updateTasks((prev) => {
+      let changed = false
       const next = new Map(prev)
-      for (const [id, t] of prev.entries()) {
-        if (t.state === 'succeeded' || t.state === 'failed' || t.state === 'cancelled') {
+      for (const [id, task] of prev) {
+        if (removed.has(id) && isTerminalState(task.state)) {
           next.delete(id)
+          changed = true
         }
       }
-      return next
+      return changed ? next : prev
     })
     try {
       await window.api.transfer.clearCompleted()
-    } catch {
-      // ignore
-    }
-  }, [])
-
-  const tasksWithMetrics = useMemo(() => {
-    const list = Array.from(tasksMap.values())
-
-    return list
-      .map((t) => {
-        let speed = 0
-        let eta: number | null = null
-
-        if (t.state === 'running' || t.state === 'finalizing') {
-          const samples = samplesRef.current.get(t.taskId) ?? []
-          if (samples.length >= 2) {
-            const first = samples[0]
-            const last = samples[samples.length - 1]
-            const dt = (last.timestamp - first.timestamp) / 1000
-            const db = last.transferred - first.transferred
-            if (dt > 0.2 && db >= 0) {
-              speed = db / dt
+    } catch (error) {
+      if (generation !== lifetime.current) return
+      for (const id of removed.keys()) forgetClearedId(id)
+      if (removed.size > 0) {
+        updateTasks((prev) => {
+          let changed = false
+          const next = new Map(prev)
+          for (const [id, task] of removed) {
+            if (!next.has(id)) {
+              next.set(id, task)
+              changed = true
             }
           }
-          if (t.total > 0 && speed > 0) {
-            const remaining = Math.max(0, t.total - t.transferred)
-            eta = remaining / speed
-          }
-        }
-
-        return {
-          ...t,
-          speed,
-          eta
-        }
-      })
-      .sort((a, b) => {
-        // Active tasks first, then by createdAt desc
-        const aActive = a.state === 'queued' || a.state === 'running' || a.state === 'finalizing'
-        const bActive = b.state === 'queued' || b.state === 'running' || b.state === 'finalizing'
-        if (aActive && !bActive) return -1
-        if (!aActive && bActive) return 1
-        return b.createdAt - a.createdAt
-      })
-  }, [tasksMap])
-
-  const activeCount = useMemo(() => {
-    let count = 0
-    for (const t of tasksMap.values()) {
-      if (t.state === 'queued' || t.state === 'running' || t.state === 'finalizing') {
-        count++
+          return changed ? next : prev
+        })
       }
+      onErrorRef.current?.('clearCompleted', error)
     }
-    return count
-  }, [tasksMap])
+  }, [forgetClearedId, releaseCancellingId, rememberClearedId, updateTasks])
+
+  const tasksWithMetrics = useMemo(
+    () => buildTransferTasks(tasksMap.values(), samplesRef.current),
+    [tasksMap]
+  )
+
+  const activeCount = useMemo(() => countActiveTasks(tasksMap.values()), [tasksMap])
 
   return {
     tasks: tasksWithMetrics,
     activeCount,
     cancellingIds,
+    retryingIds,
     cancel,
     retry,
     clear,

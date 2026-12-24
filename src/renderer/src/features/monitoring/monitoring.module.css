@@ -9,15 +9,6 @@
   opacity: 0.72;
 }
 
-.monitor-host {
-  margin: 0;
-  font-size: 12px;
-  color: var(--monitor-text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .monitor-host-chip {
   display: flex;
   align-items: center;
@@ -130,8 +121,7 @@
 }
 
 .monitor-proc-head span {
-  color: #f0f2f5;
-  border-right-color: var(--border-on-accent);
+  color: var(--text-on-accent);
 }
 
 .monitor-proc-row span {
@@ -146,7 +136,6 @@
 .monitor-proc-head .monitor-proc-cpu {
   background: var(--metric-cpu-header);
   text-align: center;
-  color: #f0f2f5;
 }
 
 .monitor-proc-list {

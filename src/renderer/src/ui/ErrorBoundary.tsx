@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import i18n from '../i18n'
 
 interface Props {
   children: ReactNode
@@ -24,14 +25,16 @@ export class ErrorBoundary extends Component<Props, State> {
     if (this.state.error) {
       return (
         this.props.fallback ?? (
-          <div className="error-boundary">
-            <p>界面出错：{this.state.error.message}</p>
+          <div className="error-boundary" role="alert">
+            <p>
+              {i18n.t('app.errorTitle')}: {this.state.error.message}
+            </p>
             <button
               type="button"
               className="btn-secondary btn-sm"
               onClick={() => this.setState({ error: null })}
             >
-              重试
+              {i18n.t('app.retry')}
             </button>
           </div>
         )

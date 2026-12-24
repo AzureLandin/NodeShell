@@ -120,7 +120,8 @@ func RunMCP(ctx context.Context, in io.Reader, out io.Writer, errOut io.Writer) 
 		idleTimeout = time.Duration(st.McpIdleTimeoutMinutes) * time.Minute
 		mcpMode = permission.ParseMCPMode(st.McpPermissionMode)
 	} else {
-		fmt.Fprintf(errOut, "nodeshell: read settings: %v\n", err)
+		mcpMode = permission.MCPModeLocal
+		fmt.Fprintf(errOut, "nodeshell: read settings, using local permissions: %v\n", err)
 	}
 
 	// external: the MCP client owns user consent; do not construct NativeGate.

@@ -4,6 +4,7 @@
 package knownhosts
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ type Store struct {
 	mu     sync.Mutex
 	path   string
 	cache  map[string]string // nil until Load
+	disk   [sha256.Size]byte
 	writer func(path string, v any) error
 }
 
@@ -53,38 +55,66 @@ func New(dir string) *Store {
 }
 
 // write persists v atomically through the package-internal writer seam
-// (defaults to atomicfile.WriteJSON; tests inject failures).
-func (s *Store) write(v any) error {
+// using the already encoded JSON when there is no test writer.
+func (s *Store) write(v any, encoded []byte) error {
 	if s.writer != nil {
 		return s.writer(s.path, v)
 	}
-	return atomicfile.WriteJSON(s.path, v)
+	return atomicfile.Write(s.path, encoded)
 }
 
 // Load reads the store into memory (call once at process start).
 func (s *Store) Load() error {
-	cache, err := s.read()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, err := s.read()
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cache = cache
-	return nil
+	return s.refreshLocked(raw)
 }
 
-// Check returns the host-key verdict, auto-loading when not loaded yet.
+// Check returns a verdict after checking for changes made by other processes.
 func (s *Store) Check(host string, port int, fingerprint string) (CheckResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cache == nil {
-		cache, err := s.read()
-		if err != nil {
+	raw, err := s.read()
+	if err != nil {
+		return CheckResult{}, err
+	}
+	if s.cache == nil || s.disk != fileDigest(raw) {
+		lock, err := atomicfile.LockExisting(s.path + ".lock")
+		switch {
+		case err == nil:
+			defer lock.Close()
+			raw, err = s.read()
+			if err != nil {
+				return CheckResult{}, err
+			}
+		case errors.Is(err, os.ErrNotExist), errors.Is(err, os.ErrPermission):
+			// A standalone or read-only store can use the atomic snapshot
+			// from the initial read without creating a sidecar or writing.
+		default:
+			return CheckResult{}, &Error{Code: apperror.ConfigReadFailed, Message: "Failed to read known hosts"}
+		}
+		if err := s.refreshLocked(raw); err != nil {
 			return CheckResult{}, err
 		}
-		s.cache = cache
 	}
 	return s.checkLocked(host, port, fingerprint), nil
+}
+
+func (s *Store) refreshLocked(raw []byte) error {
+	digest := fileDigest(raw)
+	if s.cache != nil && s.disk == digest {
+		return nil
+	}
+	cache, err := parse(raw)
+	if err != nil {
+		return err
+	}
+	s.cache, s.disk = cache, digest
+	return nil
 }
 
 // CheckSync returns the verdict from memory without touching disk; it fails
@@ -104,22 +134,33 @@ func (s *Store) CheckSync(host string, port int, fingerprint string) (CheckResul
 func (s *Store) Remember(host string, port int, fingerprint string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cache == nil {
-		cache, err := s.read()
-		if err != nil {
-			return err
-		}
-		s.cache = cache
+	writeErr := &Error{Code: apperror.ConfigWriteFailed, Message: "Failed to write known hosts"}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return writeErr
 	}
-	next := make(map[string]string, len(s.cache)+1)
-	for k, v := range s.cache {
-		next[k] = v
+	lock, err := atomicfile.Lock(s.path + ".lock")
+	if err != nil {
+		return writeErr
+	}
+	defer lock.Close()
+
+	raw, err := s.read()
+	if err != nil {
+		return err
+	}
+	next, err := parse(raw)
+	if err != nil {
+		return err
 	}
 	next[fmt.Sprintf("%s:%d", host, port)] = fingerprint
-	if err := s.write(next); err != nil {
-		return &Error{Code: apperror.ConfigWriteFailed, Message: "Failed to write known hosts"}
+	encoded, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return writeErr
 	}
-	s.cache = next
+	if err := s.write(next, encoded); err != nil {
+		return writeErr
+	}
+	s.cache, s.disk = next, fileDigest(encoded)
 	return nil
 }
 
@@ -134,17 +175,39 @@ func (s *Store) checkLocked(host string, port int, fingerprint string) CheckResu
 	return CheckResult{Status: "changed", Previous: previous}
 }
 
-func (s *Store) read() (map[string]string, error) {
+func (s *Store) read() ([]byte, error) {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]string{}, nil
+			return nil, nil
 		}
 		return nil, &Error{Code: apperror.ConfigReadFailed, Message: "Failed to read known hosts"}
 	}
-	var file map[string]string
-	if err := json.Unmarshal(raw, &file); err != nil {
-		return nil, &Error{Code: apperror.ConfigReadFailed, Message: "Known hosts file is corrupt"}
+	return raw, nil
+}
+
+func fileDigest(raw []byte) [sha256.Size]byte {
+	if raw == nil {
+		return [sha256.Size]byte{}
+	}
+	return sha256.Sum256(raw)
+}
+
+func parse(raw []byte) (map[string]string, error) {
+	file := map[string]string{}
+	if raw == nil {
+		return file, nil
+	}
+	corrupt := &Error{Code: apperror.ConfigReadFailed, Message: "Known hosts file is corrupt"}
+	var entries map[string]*string
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return nil, corrupt
+	}
+	for host, fingerprint := range entries {
+		if fingerprint == nil {
+			return nil, corrupt
+		}
+		file[host] = *fingerprint
 	}
 	return file, nil
 }

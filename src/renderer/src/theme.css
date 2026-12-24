@@ -14,6 +14,10 @@
   --dur-sidebar: 240ms;
   --dur-sidebar-collapse: 200ms;
   --chrome-gap: 8px;
+
+  /* Theme-independent monospace stack shared by terminal-like UI. */
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Cascadia Mono', 'Courier New',
+    monospace;
 }
 
 [data-theme='dark'] {
@@ -30,7 +34,6 @@
   --bg-overlay: rgba(0, 0, 0, 0.32);
   --glass-border: rgba(255, 255, 255, 0.14);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  --bg-danger: #4a2d2d;
   --bg-warn-banner: #2a2220;
 
   --border-default: #333333;
@@ -75,12 +78,28 @@
 
   --status-connecting: #e6b800;
   --status-success: #3d9a50;
-  --status-idle: #888888;
   --status-error: #cc4444;
   --status-upload: #e07050;
 
+  /* Semantic status surfaces — tints derived from the palette above. */
+  --status-info-bg: rgba(74, 143, 208, 0.14);
+  --status-info-border: rgba(74, 143, 208, 0.35);
+  --status-success-bg: rgba(61, 154, 80, 0.14);
+  --status-success-border: rgba(61, 154, 80, 0.3);
+  --status-success-glow: rgba(61, 154, 80, 0.4);
+  --status-success-ring: rgba(61, 154, 80, 0.2);
+  --status-warning-bg: rgba(230, 184, 0, 0.15);
+  --status-warning-border: rgba(230, 184, 0, 0.3);
+  --status-error-bg: rgba(204, 68, 68, 0.14);
+  --status-error-bg-subtle: rgba(204, 68, 68, 0.08);
+  --status-error-border: rgba(204, 68, 68, 0.3);
+
+  --bg-selected: rgba(74, 143, 208, 0.1);
+  --bg-zebra: rgba(0, 0, 0, 0.12);
+  --bg-drop-overlay: rgba(20, 30, 45, 0.72);
+  --bg-drop-overlay-panel: rgba(30, 50, 80, 0.9);
+
   --icon-folder-start: #d4a84b;
-  --icon-folder-end: #b8862e;
 
   --host-avatar-start: #3a4a5e;
   --host-avatar-end: #2a3544;
@@ -88,7 +107,6 @@
   --host-badge-bg: #2a3140;
   --host-badge-border: #3d4658;
   --host-badge-text: #d0d8e4;
-  --host-port: #9aa0a6;
 
   --metric-cpu: #7dcea0;
   --metric-mem: #e6b07a;
@@ -101,7 +119,6 @@
     0 1px 2px rgba(0, 0, 0, 0.9);
   --monitor-text: #d8dce3;
   --monitor-text-muted: #a8b0bc;
-  --monitor-proc-cpu: #d8dce3;
   --sftp-name: #d8dce3;
   --sftp-name-dir: #e8eaed;
   --border-on-accent: rgba(255, 255, 255, 0.12);
@@ -123,7 +140,6 @@
   --bg-overlay: rgba(15, 20, 28, 0.28);
   --glass-border: rgba(255, 255, 255, 0.55);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --bg-danger: #fef1f1;
   --bg-warn-banner: #fff7eb;
 
   --border-default: #d0d6e0;
@@ -168,12 +184,28 @@
 
   --status-connecting: #b8860b;
   --status-success: #1f7a3a;
-  --status-idle: #6d7888;
   --status-error: #b42318;
   --status-upload: #c24e2a;
 
+  /* Semantic status surfaces — tints derived from the palette above. */
+  --status-info-bg: rgba(43, 108, 176, 0.1);
+  --status-info-border: rgba(43, 108, 176, 0.3);
+  --status-success-bg: rgba(31, 122, 58, 0.12);
+  --status-success-border: rgba(31, 122, 58, 0.3);
+  --status-success-glow: rgba(31, 122, 58, 0.3);
+  --status-success-ring: rgba(31, 122, 58, 0.18);
+  --status-warning-bg: rgba(184, 134, 11, 0.12);
+  --status-warning-border: rgba(184, 134, 11, 0.3);
+  --status-error-bg: rgba(180, 35, 24, 0.1);
+  --status-error-bg-subtle: rgba(180, 35, 24, 0.06);
+  --status-error-border: rgba(180, 35, 24, 0.28);
+
+  --bg-selected: rgba(43, 108, 176, 0.08);
+  --bg-zebra: rgba(15, 20, 28, 0.04);
+  --bg-drop-overlay: rgba(226, 232, 240, 0.82);
+  --bg-drop-overlay-panel: rgba(30, 50, 80, 0.92);
+
   --icon-folder-start: #c9963a;
-  --icon-folder-end: #a67a28;
 
   --host-avatar-start: #5a7290;
   --host-avatar-end: #3e536c;
@@ -181,7 +213,6 @@
   --host-badge-bg: #eef3f9;
   --host-badge-border: #c9d4e2;
   --host-badge-text: #334155;
-  --host-port: #64748b;
 
   --metric-cpu: #2f9a5c;
   --metric-mem: #c97a2e;
@@ -192,7 +223,6 @@
   --monitor-bar-text-shadow: 0 0 transparent;
   --monitor-text: #5c6678;
   --monitor-text-muted: #7a8496;
-  --monitor-proc-cpu: #5c6678;
   --sftp-name: #4a5568;
   --sftp-name-dir: #3d485c;
   --border-on-accent: rgba(255, 255, 255, 0.22);

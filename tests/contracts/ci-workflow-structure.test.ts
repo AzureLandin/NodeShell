@@ -91,6 +91,31 @@ describe('CI race and static gates', () => {
     expect(ci).toContain("grep -v '/node_modules/'")
   })
 
+  it('fails on go list errors or an empty Go package list', () => {
+    const step = stepSection(ci, 'Go tests')
+    expect(step).toContain('if ! go list ./...')
+    expect(step).not.toMatch(/go list[^\n]*\|\|\s*true/)
+    expect(step).toContain('[ ! -s "$pkgs" ]')
+    expect(step).toContain('no Go packages to test')
+  })
+
+  it('installs Linux build dependencies once', () => {
+    const matches = ci.match(/^ {6}- name: Install Linux dependencies$/gm) ?? []
+    expect(matches).toHaveLength(1)
+  })
+
+  it('checks production initial bundle size from a manifest that is removed before packaging', () => {
+    expect(ci).toContain('npm run build:wails -- --manifest')
+    expect(ci).toContain('node scripts/check-bundle.mjs')
+    expect(ci).toContain('rm -rf frontend/dist/.vite')
+    const buildFrontend = stepSection(ci, 'Build frontend')
+    const check = stepSection(ci, 'Check bundle size')
+    expect(buildFrontend).toContain('--manifest')
+    expect(check).toContain('node scripts/check-bundle.mjs')
+    expect(check).toContain('rm -rf frontend/dist/.vite')
+    expect(ci.indexOf('Check bundle size')).toBeLessThan(ci.indexOf('wails build'))
+  })
+
   it('gates on gofmt for tracked Go files without adding a toolchain', () => {
     expect(ci).toContain("git ls-files -z '*.go' | xargs -0 gofmt -l")
   })

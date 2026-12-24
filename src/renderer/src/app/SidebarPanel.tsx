@@ -34,7 +34,7 @@ export function SidebarPanel({
     >
       <TabsList
         className="sidebar-tabs"
-        aria-label={t('sidebar.railLabel')}
+        aria-label={t('sidebar.tabsLabel')}
         activateOnFocus={false}
       >
         <TabsTab value="monitor" className={tab === 'monitor' ? 'is-active' : undefined}>

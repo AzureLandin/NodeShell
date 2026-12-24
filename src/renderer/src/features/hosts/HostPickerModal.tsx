@@ -1,25 +1,17 @@
 import styles from './hosts.module.css'
 import { bindStyles } from '../../ui/class-names'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import {
-  faBolt,
-  faArrowsRotate,
-  faMagnifyingGlass,
-  faPen,
-  faPlus,
-  faServer,
-  faTrash,
-  faXmark
-} from '@fortawesome/free-solid-svg-icons'
+import { faPlus, faServer } from '@fortawesome/free-solid-svg-icons'
 import type { HostConfig } from '../../../../shared/types'
 import { parseIpcThrownError } from '../../../../shared/ipc-error'
 import { Button } from '../../ui/button'
-import { IconButton } from '../../ui/icon-button'
 import { ConfirmModal } from '../../ui/ConfirmModal'
-import { HostForm, type HostFormSubmit } from './HostForm'
 import { ModalShell, useModalClose } from '../../ui/ModalShell'
+import { HostForm, type HostFormSubmit } from './HostForm'
+import { HostPickerHeader } from './HostPickerHeader'
+import { HostPickerHostList } from './HostPickerHostList'
 
 const classes = bindStyles(styles)
 
@@ -51,6 +43,8 @@ function HostPickerModalBody({
   onRemove,
   formMode,
   setFormMode,
+  pendingDelete,
+  setPendingDelete,
   submitting,
   setSubmitting,
   removing,
@@ -70,6 +64,8 @@ function HostPickerModalBody({
   onRemove: (id: string) => Promise<void>
   formMode: FormMode | null
   setFormMode: React.Dispatch<React.SetStateAction<FormMode | null>>
+  pendingDelete: HostConfig | null
+  setPendingDelete: React.Dispatch<React.SetStateAction<HostConfig | null>>
   submitting: boolean
   setSubmitting: (submitting: boolean) => void
   removing: boolean
@@ -83,21 +79,9 @@ function HostPickerModalBody({
   const { t } = useTranslation()
   const requestClose = useModalClose()
   const [searchTerm, setSearchTerm] = useState('')
-  const [pendingDelete, setPendingDelete] = useState<HostConfig | null>(null)
   const [commandError, setCommandError] = useState<string | null>(null)
   const removePending = useRef(false)
   const busy = connecting || submitting || removing
-
-  const filteredHosts = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase()
-    if (!q) return hosts
-    return hosts.filter(
-      (h) =>
-        h.name.toLowerCase().includes(q) ||
-        h.host.toLowerCase().includes(q) ||
-        h.username.toLowerCase().includes(q)
-    )
-  }, [hosts, searchTerm])
 
   const handleDelete = (host: HostConfig): void => {
     setCommandError(null)
@@ -134,95 +118,37 @@ function HostPickerModalBody({
     setFormMode((current) => (current === submittedMode ? null : current))
   }
 
+  // Both the empty state and the editor panel render the same form; keep a
+  // single render path so props cannot drift between the two branches.
+  const renderHostForm = (mode: FormMode): React.JSX.Element => (
+    <HostForm
+      initial={mode.type === 'edit' ? { ...mode.host, id: mode.host.id } : undefined}
+      onSubmit={handleFormSubmit}
+      onSubmittingChange={setSubmitting}
+      onCancel={() => setFormMode(null)}
+    />
+  )
+
   const hasHosts = hosts.length > 0
 
   return (
     <>
-      <div className={classes('host-picker-header')}>
-        <div className={classes('host-picker-title-block')}>
-          <div className={classes('host-picker-title-row')}>
-            <FontAwesomeIcon
-              icon={faServer}
-              className={classes('host-picker-header-icon')}
-              aria-hidden="true"
-            />
-            <h3 id="host-picker-title" className={classes('modal-title')}>
-              {t('hostsPicker.title')}
-            </h3>
-          </div>
-          <p className={classes('modal-subtitle')}>{t('hostsPicker.subtitle')}</p>
-        </div>
-        <div className={classes('host-picker-header-actions')}>
-          {onRefresh && (
-            <IconButton
-              aria-label={t('hostsPicker.refresh')}
-              title={t('hostsPicker.refresh')}
-              onClick={onRefresh}
-              disabled={busy || refreshing}
-            >
-              <FontAwesomeIcon icon={faArrowsRotate} />
-            </IconButton>
-          )}
-          <Button
-            type="button"
-            variant="primary"
-            size="small"
-            onClick={() => setFormMode({ type: 'create' })}
-            disabled={busy || loading || (!hasData && Boolean(loadError))}
-            startIcon={<FontAwesomeIcon icon={faPlus} />}
-          >
-            {t('hosts.new')}
-          </Button>
-          <IconButton
-            type="button"
-            className={classes('settings-modal-close')}
-            aria-label={t('common.dismiss')}
-            onClick={requestClose}
-            disabled={busy}
-          >
-            <FontAwesomeIcon icon={faXmark} />
-          </IconButton>
-        </div>
-      </div>
-
-      {loadError && (
-        <div className={classes('host-query-feedback')} role="alert">
-          <p>{t(hasData ? 'hostsPicker.refreshFailed' : 'hostsPicker.loadFailed')}</p>
-          <p>{loadError}</p>
-          {onRefresh && (
-            <Button
-              variant="secondary"
-              size="small"
-              onClick={onRefresh}
-              disabled={busy || refreshing}
-            >
-              {t('hostsPicker.retry')}
-            </Button>
-          )}
-        </div>
-      )}
-      {commandError && (
-        <p className={classes('host-query-feedback form-inline-error')} role="alert">
-          {commandError}
-        </p>
-      )}
-      {refreshing && (
-        <p className={classes('host-query-feedback')} role="status">
-          {t('hostsPicker.loading')}
-        </p>
-      )}
+      <HostPickerHeader
+        busy={busy}
+        loading={loading}
+        refreshing={refreshing}
+        loadError={loadError}
+        hasData={hasData}
+        commandError={commandError}
+        onRefresh={onRefresh}
+        onCreate={() => setFormMode({ type: 'create' })}
+        onRequestClose={requestClose}
+      />
 
       {!hasData && (loading || loadError) ? null : !hasHosts ? (
         formMode ? (
           <div className={classes('host-form-overlay host-form-overlay-full')}>
-            <HostForm
-              initial={
-                formMode.type === 'edit' ? { ...formMode.host, id: formMode.host.id } : undefined
-              }
-              onSubmit={handleFormSubmit}
-              onSubmittingChange={setSubmitting}
-              onCancel={() => setFormMode(null)}
-            />
+            {renderHostForm(formMode)}
           </div>
         ) : (
           <div className={classes('host-empty')}>
@@ -235,150 +161,22 @@ function HostPickerModalBody({
         )
       ) : (
         <div className={classes('host-picker-body')}>
-          <aside className={classes('host-directory')}>
-            <div className={classes('host-search-bar')}>
-              <div className={classes('host-search-input-wrap')}>
-                <FontAwesomeIcon
-                  icon={faMagnifyingGlass}
-                  className={classes('host-search-icon')}
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  className={classes('host-search-input')}
-                  placeholder={t('hostsPicker.search')}
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  aria-label={t('hostsPicker.search')}
-                />
-                {searchTerm && (
-                  <button
-                    type="button"
-                    className={classes('host-search-clear')}
-                    onClick={() => setSearchTerm('')}
-                    aria-label={t('hostsPicker.clearSearch')}
-                  >
-                    <FontAwesomeIcon icon={faXmark} aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-              <div className={classes('host-directory-count')}>
-                {t('hostsPicker.hostCount', { count: filteredHosts.length })}
-              </div>
-            </div>
-
-            <ul className={classes('host-directory-list')} role="list">
-              {filteredHosts.length === 0 ? (
-                <li className={classes('host-search-empty')}>
-                  <p className={classes('host-search-empty-text')}>
-                    {t('hostsPicker.noSearchResult')}
-                  </p>
-                  <button
-                    type="button"
-                    className={classes('btn-secondary btn-sm')}
-                    onClick={() => setSearchTerm('')}
-                  >
-                    {t('hostsPicker.clearSearch')}
-                  </button>
-                </li>
-              ) : (
-                filteredHosts.map((host) => {
-                  const initial = host.name.trim().charAt(0).toUpperCase() || '#'
-                  const authLabel =
-                    host.authMethod === 'privateKey' ? t('form.privateKey') : t('form.password')
-                  const isTarget = connecting && connectingHost?.id === host.id
-                  const isSelected = formMode?.type === 'edit' && formMode.host.id === host.id
-
-                  return (
-                    <li
-                      key={host.id}
-                      className={classes(`host-item${isSelected ? ' is-selected' : ''}`)}
-                      aria-current={isSelected ? 'true' : undefined}
-                      onClick={() => {
-                        if (!busy) setFormMode({ type: 'edit', host })
-                      }}
-                    >
-                      <div className={classes('host-item-top')}>
-                        <div className={classes('host-item-avatar')} aria-hidden="true">
-                          {initial}
-                        </div>
-                        <div className={classes('host-item-headline')}>
-                          <span className={classes('host-item-name')} title={host.name}>
-                            {host.name}
-                          </span>
-                          <span className={classes('host-item-badge')}>{authLabel}</span>
-                        </div>
-                      </div>
-
-                      <div className={classes('host-item-endpoint')}>
-                        <span
-                          className={classes('host-item-endpoint-text')}
-                          title={`${host.username}@${host.host}:${host.port}`}
-                        >
-                          {host.username}@{host.host}:{host.port}
-                        </span>
-                      </div>
-
-                      <div
-                        className={classes('host-item-actions')}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <Button
-                          type="button"
-                          variant="primary"
-                          size="small"
-                          className={classes('host-item-btn-connect')}
-                          disabled={busy}
-                          onClick={() => onConnect(host)}
-                          title={isTarget ? t('auth.connecting') : t('hosts.connect')}
-                          startIcon={<FontAwesomeIcon icon={faBolt} />}
-                        >
-                          {isTarget ? t('auth.connecting') : t('hosts.connect')}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="small"
-                          disabled={busy}
-                          onClick={() => {
-                            if (!busy) setFormMode({ type: 'edit', host })
-                          }}
-                          title={t('hosts.edit')}
-                          aria-label={t('hosts.edit')}
-                          startIcon={<FontAwesomeIcon icon={faPen} />}
-                        >
-                          {t('hosts.edit')}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="danger"
-                          size="small"
-                          disabled={busy}
-                          onClick={() => handleDelete(host)}
-                          title={t('hosts.delete')}
-                          aria-label={t('hosts.delete')}
-                          startIcon={<FontAwesomeIcon icon={faTrash} />}
-                        >
-                          {t('hosts.delete')}
-                        </Button>
-                      </div>
-                    </li>
-                  )
-                })
-              )}
-            </ul>
-          </aside>
+          <HostPickerHostList
+            hosts={hosts}
+            searchTerm={searchTerm}
+            onSearchChange={setSearchTerm}
+            selectedHostId={formMode?.type === 'edit' ? formMode.host.id : null}
+            connecting={connecting}
+            connectingHost={connectingHost}
+            busy={busy}
+            onConnect={onConnect}
+            onEdit={(host) => setFormMode({ type: 'edit', host })}
+            onDelete={handleDelete}
+          />
 
           <main className={classes('host-editor')}>
             {formMode ? (
-              <HostForm
-                initial={
-                  formMode.type === 'edit' ? { ...formMode.host, id: formMode.host.id } : undefined
-                }
-                onSubmit={handleFormSubmit}
-                onSubmittingChange={setSubmitting}
-                onCancel={() => setFormMode(null)}
-              />
+              renderHostForm(formMode)
             ) : (
               <div className={classes('host-editor-placeholder')}>
                 <div className={classes('host-editor-placeholder-icon')} aria-hidden="true">
@@ -436,24 +234,34 @@ export function HostPickerModal({
   onClose
 }: HostPickerModalProps): React.JSX.Element {
   const [formMode, setFormMode] = useState<FormMode | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<HostConfig | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [removing, setRemoving] = useState(false)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && formMode && !connecting && !submitting && !removing)
+      // A nested confirmation owns Escape while it is open, and an in-flight
+      // save/removal must keep its editing draft.
+      if (
+        e.key === 'Escape' &&
+        formMode &&
+        !pendingDelete &&
+        !connecting &&
+        !submitting &&
+        !removing
+      )
         setFormMode(null)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [formMode, connecting, submitting, removing])
+  }, [formMode, pendingDelete, connecting, submitting, removing])
 
   return (
     <ModalShell
       onClose={onClose}
       dialogClassName={classes('host-picker-modal')}
       labelledBy="host-picker-title"
-      closeOnEscape={!formMode && !connecting && !submitting && !removing}
+      closeOnEscape={!formMode && !pendingDelete && !connecting && !submitting && !removing}
       closeOnOverlayClick={!connecting && !submitting && !removing}
     >
       <HostPickerModalBody
@@ -466,6 +274,8 @@ export function HostPickerModal({
         onRemove={onRemove}
         formMode={formMode}
         setFormMode={setFormMode}
+        pendingDelete={pendingDelete}
+        setPendingDelete={setPendingDelete}
         submitting={submitting}
         setSubmitting={setSubmitting}
         removing={removing}

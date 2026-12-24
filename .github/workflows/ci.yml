@@ -123,9 +123,16 @@ jobs:
           sudo apt-get install -y gcc pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
 
       # main.go embeds all:frontend/dist, so the Vite build must exist before
-      # go vet / go test can compile the package tree.
+      # go vet / go test can compile the package tree. The manifest is emitted
+      # only for the bundle-size check and removed before embedding/packaging.
       - name: Build frontend
-        run: npm run build:wails
+        run: npm run build:wails -- --manifest
+
+      - name: Check bundle size
+        shell: bash
+        run: |
+          node scripts/check-bundle.mjs
+          rm -rf frontend/dist/.vite
 
       - name: Vet
         run: go vet ./...
@@ -136,8 +143,26 @@ jobs:
           set -euo pipefail
           # npm may drop Go sources under node_modules (e.g. flatted); never test those.
           # Test packages one-by-one so a hung package is identifiable (90s cap each).
-          tmp="$(mktemp)"
-          go list ./... | grep -v '/node_modules/' >"$tmp" || true
+          all_pkgs="$(mktemp)"
+          pkgs="$(mktemp)"
+          trap 'rm -f "$all_pkgs" "$pkgs"' EXIT
+          if ! go list ./... >"$all_pkgs"; then
+            echo "go list ./... failed" >&2
+            exit 1
+          fi
+          grep -v '/node_modules/' "$all_pkgs" >"$pkgs" || {
+            status=$?
+            # grep exits 1 when every package was filtered out; report that as an
+            # empty package list below. Higher statuses are real grep failures.
+            if [ "$status" -gt 1 ]; then
+              echo "failed to filter Go package list" >&2
+              exit "$status"
+            fi
+          }
+          if [ ! -s "$pkgs" ]; then
+            echo "no Go packages to test after filtering node_modules" >&2
+            exit 1
+          fi
           {
             failed=0
             while IFS= read -r pkg || [ -n "$pkg" ]; do
@@ -148,8 +173,7 @@ jobs:
                 failed=1
                 break
               fi
-            done <"$tmp"
-            rm -f "$tmp"
+            done <"$pkgs"
             exit "$failed"
           } 2>&1 | tee go-test.log
           # pipefail already fails the step when a package fails; this keeps the
@@ -167,12 +191,6 @@ jobs:
 
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0
-
-      - name: Install Linux dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - name: Install NSIS
         if: matrix.platform == 'windows'

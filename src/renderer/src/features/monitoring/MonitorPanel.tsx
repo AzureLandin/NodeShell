@@ -1,7 +1,8 @@
 import styles from './monitoring.module.css'
 import { bindStyles } from '../../ui/class-names'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { formatBytes as formatSharedBytes } from '../../../../shared/format-bytes'
 import type { MonitorSnapshot } from '../../../../shared/types'
 
 const classes = bindStyles(styles)
@@ -17,16 +18,7 @@ const CHART_H = 72
 const LABEL_W = 28
 
 function formatBytes(bytes: number): string {
-  const n = Number(bytes)
-  if (!Number.isFinite(n) || n < 0) return '0B'
-  if (n < 1024) return `${Math.round(n)}B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n >= 100 * 1024 ? 0 : 1)}K`
-  if (n < 1024 * 1024 * 1024) {
-    const mb = n / (1024 * 1024)
-    return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)}M`
-  }
-  const gb = n / (1024 * 1024 * 1024)
-  return `${gb.toFixed(1)}G`
+  return formatSharedBytes(bytes, { compact: true })
 }
 
 function formatRate(bps: number | null): string {
@@ -133,13 +125,21 @@ function NetProbe({
   return (
     <div className={classes('net-probe')}>
       <div className={classes('net-probe-header')}>
-        <span className={classes('net-probe-dir net-probe-up')} title={t('monitor.netUp')}>
+        <span
+          className={classes('net-probe-dir net-probe-up')}
+          title={t('monitor.netUp')}
+          aria-label={`${t('monitor.netUp')}: ${formatRate(txBps)}`}
+        >
           <span className={classes('net-probe-arrow')} aria-hidden>
             ↑
           </span>
           <span>{formatRate(txBps)}</span>
         </span>
-        <span className={classes('net-probe-dir net-probe-down')} title={t('monitor.netDown')}>
+        <span
+          className={classes('net-probe-dir net-probe-down')}
+          title={t('monitor.netDown')}
+          aria-label={`${t('monitor.netDown')}: ${formatRate(rxBps)}`}
+        >
           <span className={classes('net-probe-arrow')} aria-hidden>
             ↓
           </span>
@@ -199,30 +199,56 @@ export function MonitorPanel({
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [netHistory, setNetHistory] = useState<NetSample[]>([])
+  const activeSessionRef = useRef(activeSessionId)
+  const connectedRef = useRef(connected)
+  const previousSessionRef = useRef<string | null>(null)
+  // Incremented when the monitored session identity changes; a subscription
+  // created for an older activation must not apply its late events.
+  const generationRef = useRef(0)
+
+  useEffect(() => {
+    activeSessionRef.current = activeSessionId
+    connectedRef.current = connected
+    if (previousSessionRef.current !== activeSessionId) {
+      previousSessionRef.current = activeSessionId
+      generationRef.current += 1
+    }
+    // Clear immediately on any session switch or disconnect so the previous
+    // host's title/metrics/graph can never bleed into the new activation.
+    setSnapshot(null)
+    setError(null)
+    setNetHistory([])
+  }, [activeSessionId, connected])
 
   useEffect(() => {
     const monitor = window.api.monitor
     if (!monitor) return
+    const generation = generationRef.current
     return monitor.onUpdate((event) => {
-      if (event.sessionId !== activeSessionId) {
-        if (event.sessionId === null && !activeSessionId) {
-          setSnapshot(null)
-          setError(null)
-          setNetHistory([])
-        }
+      // Drop frames from a previous activation (or a disconnected session)
+      // that arrive during the debounce before the new session is active.
+      if (
+        generationRef.current !== generation ||
+        !connectedRef.current ||
+        event.sessionId !== activeSessionRef.current
+      ) {
         return
       }
       setSnapshot(event.snapshot)
       setError(event.error ?? null)
+      if (!event.snapshot) {
+        setNetHistory([])
+        return
+      }
+      const { netRxBps, netTxBps } = event.snapshot
       if (
-        event.snapshot &&
-        event.snapshot.netRxBps !== null &&
-        event.snapshot.netTxBps !== null &&
-        Number.isFinite(event.snapshot.netRxBps) &&
-        Number.isFinite(event.snapshot.netTxBps)
+        netRxBps !== null &&
+        netTxBps !== null &&
+        Number.isFinite(netRxBps) &&
+        Number.isFinite(netTxBps)
       ) {
         setNetHistory((prev) => {
-          const next = [...prev, { rx: event.snapshot!.netRxBps!, tx: event.snapshot!.netTxBps! }]
+          const next = [...prev, { rx: netRxBps, tx: netTxBps }]
           return next.length > NET_HISTORY ? next.slice(-NET_HISTORY) : next
         })
       }
@@ -242,9 +268,6 @@ export function MonitorPanel({
       }
     }
     void monitor.setActive(null)
-    setSnapshot(null)
-    setError(null)
-    setNetHistory([])
     return undefined
   }, [activeSessionId, activeSessionTitle, connected])
 
@@ -262,7 +285,9 @@ export function MonitorPanel({
       <h2 className={classes('sidebar-placeholder-title')}>{t('monitor.title')}</h2>
 
       {showLive && error && !snapshot && (
-        <p className={classes('monitor-error')}>{error || t('monitor.unavailable')}</p>
+        <p className={classes('monitor-error')} role="alert">
+          {error || t('monitor.unavailable')}
+        </p>
       )}
 
       <div className={classes(`monitor-body${!snapshot ? ' monitor-body-idle' : ''}`)}>
@@ -356,7 +381,11 @@ export function MonitorPanel({
           history={netHistory}
         />
 
-        {showLive && error && snapshot && <p className={classes('monitor-error')}>{error}</p>}
+        {showLive && error && snapshot && (
+          <p className={classes('monitor-error')} role="alert">
+            {error}
+          </p>
+        )}
       </div>
     </div>
   )

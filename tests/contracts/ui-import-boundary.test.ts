@@ -101,4 +101,24 @@ describe('Base UI import boundary', () => {
     })
     expect(violations).toEqual([])
   })
+
+  it('keeps the api adapter and bridge behind the window.api contract', () => {
+    // Only main.tsx (via ./api) and files inside api/ may import from api/.
+    // Application, feature and UI code must talk to window.api instead.
+    const violations = sourceFiles(rendererRoot, true).flatMap((filePath) => {
+      const owner = relative(rendererRoot, filePath).split(sep)
+      const restricted =
+        ['app', 'features', 'ui'].includes(owner[0]) ||
+        (owner.length === 1 && owner[0] === 'App.tsx')
+      if (!restricted) return []
+      return restrictedImports(filePath, (moduleName) => {
+        if (/^@renderer\/api(?:\/|$)/.test(moduleName)) return true
+        if (!moduleName.startsWith('.')) return /^api(?:\/|$)/.test(moduleName)
+        const target = relative(rendererRoot, resolve(dirname(filePath), moduleName))
+        return target === 'api' || target.startsWith(`api${sep}`)
+      }).map((moduleName) => `${relative(rendererRoot, filePath)}: ${moduleName}`)
+    })
+
+    expect(violations).toEqual([])
+  })
 })

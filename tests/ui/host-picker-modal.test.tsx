@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { ComponentProps } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -383,5 +384,55 @@ describe('HostPickerModal query and delete feedback', () => {
     await waitFor(() => expect(onRemove).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument())
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+describe('HostPickerModal keyboard and nested confirmation', () => {
+  const host: HostConfig = {
+    id: 'h1',
+    name: 'Keyboard host',
+    host: 'keyboard.example.com',
+    port: 22,
+    username: 'root',
+    authMethod: 'password'
+  }
+  const props = (): Omit<ComponentProps<typeof HostPickerModal>, 'hosts'> => ({
+    onConnect: vi.fn(),
+    onCreate: vi.fn(),
+    onUpdate: vi.fn(),
+    onRemove: vi.fn(),
+    onClose: vi.fn()
+  })
+
+  function hostRow(): HTMLElement {
+    const row = screen.getByText('Keyboard host').closest('li')
+    if (!row) throw new Error('host row not found')
+    return row
+  }
+
+  it('activates a focused host row with Enter but not a nested button keydown', () => {
+    renderWithI18n(<HostPickerModal {...props()} hosts={[host]} />)
+    const row = hostRow()
+    expect(row).toHaveAttribute('tabIndex', '0')
+
+    // A keydown bubbling from a nested action must not select the row.
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Connect' }), { key: 'Enter' })
+    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument()
+
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(screen.getByLabelText('Name')).toHaveValue('Keyboard host')
+  })
+
+  it('keeps the editing draft when Escape arrives while delete confirmation is open', async () => {
+    const user = userEvent.setup()
+    renderWithI18n(<HostPickerModal {...props()} hosts={[host]} />)
+
+    await user.click(screen.getByText('Keyboard host'))
+    await user.type(screen.getByLabelText('Name'), ' draft')
+    await user.click(screen.getByRole('button', { name: 'Delete' }))
+    expect(screen.getByText(/Delete host/i)).toBeInTheDocument()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByLabelText('Name')).toHaveValue('Keyboard host draft')
   })
 })

@@ -43,6 +43,14 @@ function SftpTextEditorBody({
   const dirtyRef = useRef(dirty)
   dirtyRef.current = dirty
   const loadGenRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     const gen = ++loadGenRef.current
@@ -52,18 +60,22 @@ function SftpTextEditorBody({
     void (async () => {
       try {
         const result = await window.api.sftp.readText(sessionId, target.remotePath)
-        if (gen !== loadGenRef.current) return
+        if (!mountedRef.current || gen !== loadGenRef.current) return
         setResolvedPath(result.path)
         setContent(result.content)
         setBaseline(result.content)
         setEditorEpoch((n) => n + 1)
         setLoading(false)
       } catch (e) {
-        if (gen !== loadGenRef.current) return
+        if (!mountedRef.current || gen !== loadGenRef.current) return
         setError(e instanceof Error ? e.message : t('sftp.error'))
         setLoading(false)
       }
     })()
+    return () => {
+      // Invalidate in-flight reads and saves on unmount or session/path change.
+      loadGenRef.current += 1
+    }
   }, [sessionId, target.remotePath, t])
 
   const attemptClose = useCallback((): void => {
@@ -75,23 +87,29 @@ function SftpTextEditorBody({
   }, [requestClose])
 
   const handleSave = useCallback(async (): Promise<void> => {
-    if (loading || saving) return
+    if (loading || saving || confirmDiscard) return
+    const gen = loadGenRef.current
+    // Prefer the path returned by readText so a symlink resolves to the same
+    // destination shown in the editor instead of its unresolved alias.
+    const writePath = resolvedPath || target.remotePath
     setSaving(true)
     setError(null)
     try {
-      const result = await window.api.sftp.writeText(sessionId, target.remotePath, content)
+      const result = await window.api.sftp.writeText(sessionId, writePath, content)
+      if (!mountedRef.current || gen !== loadGenRef.current) return
       setResolvedPath(result.path)
       setBaseline(content)
     } catch (e) {
+      if (!mountedRef.current || gen !== loadGenRef.current) return
       setError(e instanceof Error ? e.message : t('sftp.error'))
     } finally {
-      setSaving(false)
+      if (mountedRef.current && gen === loadGenRef.current) setSaving(false)
     }
-  }, [loading, saving, sessionId, target.remotePath, content, t])
+  }, [loading, saving, confirmDiscard, sessionId, target.remotePath, resolvedPath, content, t])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S') && !confirmDiscard) {
         e.preventDefault()
         void handleSave()
         return
@@ -128,7 +146,11 @@ function SftpTextEditorBody({
         </button>
       </div>
 
-      {error && <p className={classes('sftp-error sftp-editor-error')}>{error}</p>}
+      {error && (
+        <p className={classes('sftp-error sftp-editor-error')} role="alert">
+          {error}
+        </p>
+      )}
 
       <div className={classes('sftp-editor-body')}>
         {loading ? (

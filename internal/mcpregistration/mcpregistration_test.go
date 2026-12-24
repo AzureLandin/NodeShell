@@ -3,12 +3,16 @@ package mcpregistration
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+
+	"nodeshell/internal/atomicfile"
 )
 
 // nativeExe is a Windows-style absolute path; on non-Windows it degrades to a
@@ -38,8 +42,11 @@ func TestConfigPathsFollowHomeLayout(t *testing.T) {
 func TestPathsEqualNormalizesSeparatorsAndCase(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "NodeShell", "nodeshell.EXE")
 	alt := strings.ReplaceAll(base, `\`, "/")
-	if !pathsEqual(base, strings.ToLower(alt)) {
-		t.Fatalf("pathsEqual(%q, %q) = false, want true", base, strings.ToLower(alt))
+	if !pathsEqual(base, alt) {
+		t.Fatalf("pathsEqual(%q, %q) = false, want true", base, alt)
+	}
+	if got, want := pathsEqual(base, strings.ToLower(alt)), runtime.GOOS == "windows"; got != want {
+		t.Fatalf("pathsEqual(%q, %q) = %v, want %v", base, strings.ToLower(alt), got, want)
 	}
 	if pathsEqual(base, filepath.Join(t.TempDir(), "other.exe")) {
 		t.Fatal("pathsEqual must distinguish different paths")
@@ -199,9 +206,9 @@ command = "C:\\Program Files\\NodeShell\\nodeshell.exe"
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			registered, stale := detectCodex(tc.text, spec)
-			if registered != tc.registered || stale != tc.stale {
-				t.Fatalf("detectCodex = (%v, %v), want (%v, %v)", registered, stale, tc.registered, tc.stale)
+			registered, stale, err := detectCodex(tc.text, spec)
+			if err != nil || registered != tc.registered || stale != tc.stale {
+				t.Fatalf("detectCodex = (%v, %v, %v), want (%v, %v, nil)", registered, stale, err, tc.registered, tc.stale)
 			}
 		})
 	}
@@ -286,7 +293,7 @@ func TestMergeOpenCodeJSONAddsSchemaWhenAbsent(t *testing.T) {
 }
 
 func TestMergeCodexTOMLAppendsBlockPreservingContent(t *testing.T) {
-	next := mergeCodexTOML("model = \"gpt\"\n[other]\nkey = 1\n", nativeSpec())
+	next := mustMergeCodex(t, "model = \"gpt\"\n[other]\nkey = 1\n", nativeSpec())
 	for _, want := range []string{`model = "gpt"`, "[other]", "key = 1", "[mcp_servers.nodeshell]", `args = ["--mcp"]`} {
 		if !strings.Contains(next, want) {
 			t.Fatalf("merged TOML lost %q:\n%s", want, next)
@@ -305,7 +312,7 @@ args = ["C:/old/nodeshell-mcp.mjs"]
 [b]
 y = 2
 `
-	next := mergeCodexTOML(existing, nativeSpec())
+	next := mustMergeCodex(t, existing, nativeSpec())
 	if strings.Count(next, "[mcp_servers.nodeshell]") != 1 {
 		t.Fatalf("nodeshell block count = %d, want 1:\n%s", strings.Count(next, "[mcp_servers.nodeshell]"), next)
 	}
@@ -332,7 +339,7 @@ model = "gpt"
 key = 1
 # after other
 `
-	next := mergeCodexTOML(existing, nativeSpec())
+	next := mustMergeCodex(t, existing, nativeSpec())
 	for _, want := range []string{"# top comment", "# before other", "# after other", `model = "gpt"`, "[other]"} {
 		if !strings.Contains(next, want) {
 			t.Fatalf("merged TOML lost %q:\n%s", want, next)
@@ -345,7 +352,7 @@ key = 1
 
 func TestMergeCodexTOMLPreservesCRLF(t *testing.T) {
 	existing := "model = \"gpt\"\r\n[other]\r\nkey = 1\r\n"
-	next := mergeCodexTOML(existing, nativeSpec())
+	next := mustMergeCodex(t, existing, nativeSpec())
 	if !strings.Contains(next, "model = \"gpt\"\r\n") {
 		t.Fatalf("CRLF lost before the block:\n%q", next)
 	}
@@ -361,7 +368,7 @@ func TestMergeCodexTOMLPreservesCRLF(t *testing.T) {
 }
 
 func TestMergeCodexTOMLWindowsPathEscaping(t *testing.T) {
-	next := mergeCodexTOML("", LaunchSpec{Command: `C:\Program Files\NodeShell\nodeshell.exe`, Args: []string{"--mcp"}})
+	next := mustMergeCodex(t, "", LaunchSpec{Command: `C:\Program Files\NodeShell\nodeshell.exe`, Args: []string{"--mcp"}})
 	if !strings.Contains(next, `command = "C:\\Program Files\\NodeShell\\nodeshell.exe"`) {
 		t.Fatalf("backslashes not escaped:\n%q", next)
 	}
@@ -372,15 +379,15 @@ func TestMergeCodexTOMLWindowsPathEscaping(t *testing.T) {
 
 func TestMergeCodexTOMLRoundTripDetectsRegistered(t *testing.T) {
 	spec := LaunchSpec{Command: `C:\Program Files\NodeShell\nodeshell.exe`, Args: []string{"--mcp"}}
-	merged := mergeCodexTOML("", spec)
-	registered, stale := detectCodex(merged, spec)
-	if !registered || stale {
-		t.Fatalf("round-trip detect = (%v, %v), want (true, false):\n%s", registered, stale, merged)
+	merged := mustMergeCodex(t, "", spec)
+	registered, stale, err := detectCodex(merged, spec)
+	if err != nil || !registered || stale {
+		t.Fatalf("round-trip detect = (%v, %v, %v), want (true, false, nil):\n%s", registered, stale, err, merged)
 	}
 }
 
 func TestMergeCodexTOMLEmptyInput(t *testing.T) {
-	next := mergeCodexTOML("", nativeSpec())
+	next := mustMergeCodex(t, "", nativeSpec())
 	if strings.TrimSpace(next) == "" || strings.Count(next, "[mcp_servers.nodeshell]") != 1 {
 		t.Fatalf("empty input produced a broken document:\n%q", next)
 	}
@@ -790,23 +797,290 @@ func TestCodexTOMLParserRejectsMalformed(t *testing.T) {
 	cases := []struct {
 		name string
 		text string
+		bad  bool
 	}{
-		{"unterminated string", "[mcp_servers.nodeshell]\ncommand = \"C:\\x\n"},
-		{"unterminated array", "[mcp_servers.nodeshell]\ncommand = \"x\"\nargs = [\"--mcp\"\n"},
-		{"missing command", "[mcp_servers.nodeshell]\nargs = [\"--mcp\"]\n"},
-		{"missing args", "[mcp_servers.nodeshell]\ncommand = \"x\"\n"},
+		{"unterminated string", "[mcp_servers.nodeshell]\ncommand = \"C:\\x\n", true},
+		{"unterminated array", "[mcp_servers.nodeshell]\ncommand = \"x\"\nargs = [\"--mcp\"\n", true},
+		{"missing command", "[mcp_servers.nodeshell]\nargs = [\"--mcp\"]\n", false},
+		{"missing args", "[mcp_servers.nodeshell]\ncommand = \"x\"\n", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			registered, stale := detectCodex(tc.text, nativeSpec())
-			if registered || !stale {
-				t.Fatalf("detectCodex = (%v, %v), want stale on malformed block", registered, stale)
+			registered, stale, err := detectCodex(tc.text, nativeSpec())
+			if registered || stale == tc.bad || errors.Is(err, ErrInvalidConfig) != tc.bad {
+				t.Fatalf("detectCodex = (%v, %v, %v), invalid TOML=%v", registered, stale, err, tc.bad)
 			}
 		})
 	}
 }
 
+func TestRegistrationJSONPreservesExtensionsAndRejectsNonObjects(t *testing.T) {
+	for _, target := range []Target{TargetCursor, TargetClaudeCode, TargetOpenCode} {
+		t.Run(string(target), func(t *testing.T) {
+			home, svc := registrationFixture(t)
+			path := configPathFor(home, target)
+			group := "mcpServers"
+			if target == TargetOpenCode {
+				group = "mcp"
+			}
+			writeTestFile(t, path, fmt.Sprintf(`{"%s":{"nodeshell":{"command":"old","disabled":true,"enabled":false,"env":{"X":"1"},"environment":{"Y":"2"},"timeout":9007199254740993}}}`, group))
+			results, err := svc.Register(string(target))
+			if err != nil || !results[0].OK {
+				t.Fatalf("Register: %+v, %v", results, err)
+			}
+			root, err := parseJSONObject(readTestConfig(t, path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, err := jsonServer(root, group, false)
+			if err != nil || entry["disabled"] != true || entry["timeout"] != json.Number("9007199254740993") ||
+				!reflect.DeepEqual(entry["env"], map[string]any{"X": "1"}) || !reflect.DeepEqual(entry["environment"], map[string]any{"Y": "2"}) {
+				t.Fatalf("extensions lost: %v, %v", entry, err)
+			}
+			if target == TargetOpenCode && (entry["enabled"] != true || entry["type"] != "local") {
+				t.Fatalf("OpenCode launch fields not updated: %v", entry)
+			}
+			for _, bad := range []string{fmt.Sprintf(`{"%s":[]}`, group), fmt.Sprintf(`{"%s":{"nodeshell":null}}`, group), fmt.Sprintf(`{"%s":{"nodeshell":"bad"}}`, group)} {
+				writeTestFile(t, path, bad)
+				results, err := svc.Register(string(target))
+				if err != nil || results[0].OK || !strings.Contains(results[0].Message, "must be an object") || readTestConfig(t, path) != bad {
+					t.Fatalf("invalid config was not rejected: %+v, %v", results, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexMergePreservesQuotedTableExtensionsAndComments(t *testing.T) {
+	for _, header := range []string{`[mcp_servers."nodeshell"]`, `["mcp_servers".nodeshell]`, `[ mcp_servers . nodeshell ]`, `[mcp_servers."node\u0073hell"]`} {
+		t.Run(header, func(t *testing.T) {
+			prefix := "# leading comment\n" + header + " # table comment\n" +
+				"notes = \"\"\"\n[not.a.header]\n\"\"\"\n" +
+				"literal = '''\n[mcp_servers.other]\n'''\n" +
+				"nested = [\n[1],\n[2],\n]\n"
+			suffix := `startup_timeout_sec = 12
+enabled_tools = ["ssh"]
+approval_mode = "never"
+[mcp_servers.nodeshell.env] # env comment
+X = "1"
+[mcp_servers.nodeshell.tools.ssh]
+enabled = false
+[[other.array]]
+key = "unchanged"
+`
+			input := prefix + "'command' = \"\"\"\nold\n\"\"\" # command comment\n" +
+				"  args = [\n    # args comment\n    'old', # value comment\n  ] # end comment\n" + suffix
+			got := mustMergeCodex(t, input, nativeSpec())
+			if !strings.HasPrefix(got, prefix) || !strings.HasSuffix(got, suffix) {
+				t.Fatalf("non-launch text changed:\n%s", got)
+			}
+			for _, want := range []string{"'command' = " + tomlQuote(nativeExe) + " # command comment", `  args = ["--mcp"] # end comment`, "# args comment", "# value comment"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q from merged TOML:\n%s", want, got)
+				}
+			}
+			if again := mustMergeCodex(t, got, nativeSpec()); again != got {
+				t.Fatalf("second merge changed bytes:\n%s", again)
+			}
+		})
+	}
+}
+
+func TestCodexFullDocumentDetectionAndUnsafeMerges(t *testing.T) {
+	quoted := tomlQuote(nativeExe)
+	for _, doc := range []string{
+		"mcp_servers.nodeshell.command = " + quoted + "\nmcp_servers.nodeshell.args = ['--mcp']\n",
+		"mcp_servers = { nodeshell = { command = " + quoted + ", args = ['--mcp'], timeout = 42 } }\n",
+		"[mcp_servers]\nnodeshell.command = " + quoted + "\nnodeshell.args = ['--mcp']\n",
+	} {
+		if registered, stale, err := detectCodex(doc, nativeSpec()); err != nil || !registered || stale {
+			t.Fatalf("legal TOML detection = %v, %v, %v for %q", registered, stale, err, doc)
+		}
+		if _, err := mergeCodexTOML(doc, nativeSpec()); !errors.Is(err, errUnsafeCodex) {
+			t.Fatalf("non-table merge = %v, want unsafe merge failure", err)
+		}
+	}
+	for _, doc := range []string{"[mcp_servers.nodeshell] # no newline", "[mcp_servers.nodeshell.env]\nX = '1'\n", "[mcp_servers.nodeshell]\nargs = [] # last line"} {
+		got := mustMergeCodex(t, doc, nativeSpec())
+		if !strings.Contains(got, "args = [\"--mcp\"]") {
+			t.Fatalf("launch args absent from %q", got)
+		}
+	}
+	home, svc := registrationFixture(t)
+	path := configPathFor(home, TargetCodex)
+	bad := "[mcp_servers.nodeshell]\ncommand = 'old'\n[unrelated]\nunterminated = [\n"
+	writeTestFile(t, path, bad)
+	if st := svc.Status()[2]; st.Detail != errInvalidCodex.Error() || st.Registered || st.Stale {
+		t.Fatalf("invalid full document status = %+v", st)
+	}
+	if results, err := svc.Register(string(TargetCodex)); err != nil || results[0].OK || readTestConfig(t, path) != bad {
+		t.Fatalf("malformed TOML was not preserved: %+v, %v", results, err)
+	}
+}
+
+func TestRegisterProtectsExternalChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		edit        func(t *testing.T, path, next string)
+		keepEditing bool
+	}{
+		{"same size and mtime", func(t *testing.T, path, next string) {
+			old, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, path, next)
+			if err := os.Chtimes(path, old.ModTime(), old.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"atomic replacement", func(t *testing.T, path, next string) {
+			if err := atomicfile.Write(path, []byte(next)); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"repeated conflicts", writeTestFile, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, svc := registrationFixture(t)
+			path := configPathFor(home, TargetClaudeCode)
+			writeTestFile(t, path, `{"external":0}`)
+			attempts := 0
+			svc.beforeCommit = func() {
+				attempts++
+				if attempts == 1 || tc.keepEditing {
+					tc.edit(t, path, fmt.Sprintf(`{"external":%d}`, attempts))
+				}
+			}
+			results, err := svc.Register(string(TargetClaudeCode))
+			if err != nil || results[0].OK == tc.keepEditing {
+				t.Fatalf("Register: %+v, %v", results, err)
+			}
+			if tc.keepEditing {
+				if attempts != 3 || results[0].Message != errConfigConflict.Error() || readTestConfig(t, path) != `{"external":3}` {
+					t.Fatalf("expected a bounded conflict preserving the last save: %d, %+v", attempts, results)
+				}
+			} else if attempts != 2 || parseTestJSONFile(t, path)["external"] != float64(1) {
+				t.Fatalf("external edit was not merged on retry: attempts %d, config %s", attempts, readTestConfig(t, path))
+			}
+		})
+	}
+}
+
+func TestRegistrationPreservesSymlinkAndRejectsInvalidLinks(t *testing.T) {
+	home, svc := registrationFixture(t)
+	path := configPathFor(home, TargetClaudeCode)
+	dotfile := filepath.Join(home, "dotfiles", "claude.json")
+	writeTestFile(t, dotfile, `{"custom":true}`)
+	link := filepath.Join("dotfiles", "claude.json")
+	if err := os.Symlink(link, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows symlink privilege unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	results, err := svc.Register(string(TargetClaudeCode))
+	if err != nil || !results[0].OK || parseTestJSONFile(t, dotfile)["custom"] != true || parseTestJSONFile(t, dotfile)["mcpServers"] == nil {
+		t.Fatalf("symlink target was not updated: %+v, %v", results, err)
+	}
+	if got, err := os.Readlink(path); err != nil || got != link {
+		t.Fatalf("symlink replaced: %q, %v", got, err)
+	}
+	other := filepath.Join(home, "other.json")
+	writeTestFile(t, other, `{"other":true}`)
+	first := readTestConfig(t, dotfile)
+	attempts := 0
+	svc.beforeCommit = func() {
+		attempts++
+		if attempts != 1 {
+			return
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("other.json", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results, err = svc.Register(string(TargetClaudeCode))
+	if err != nil || !results[0].OK || attempts != 2 || readTestConfig(t, dotfile) != first || parseTestJSONFile(t, other)["mcpServers"] == nil {
+		t.Fatalf("link retargeting was not retried: attempts %d, %+v, %v", attempts, results, err)
+	}
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	for _, directory := range []bool{false, true} {
+		if directory {
+			if err := os.Mkdir(other, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		results, err := svc.Register(string(TargetClaudeCode))
+		if err != nil || results[0].OK || results[0].Message != errConfigLink.Error() {
+			t.Fatalf("invalid symlink not rejected: %+v, %v", results, err)
+		}
+		if got, err := os.Readlink(path); err != nil || got != "other.json" {
+			t.Fatalf("invalid symlink changed: %q, %v", got, err)
+		}
+	}
+}
+
+func TestConcurrentRegistrationAndAtomicWriteFailure(t *testing.T) {
+	home, svc := registrationFixture(t)
+	path := configPathFor(home, TargetClaudeCode)
+	writeTestFile(t, path, `{"other":true}`)
+	var group sync.WaitGroup
+	for range 12 {
+		group.Go(func() {
+			results, err := svc.Register(string(TargetClaudeCode))
+			if err != nil || !results[0].OK {
+				t.Errorf("concurrent register: %+v, %v", results, err)
+			}
+		})
+	}
+	group.Wait()
+	if config := parseTestJSONFile(t, path); config["other"] != true || config["mcpServers"] == nil {
+		t.Fatalf("concurrent config lost data: %v", config)
+	}
+	before := readTestConfig(t, path)
+	original := atomicWrite
+	defer func() { atomicWrite = original }()
+	atomicWrite = func(path string, _ []byte) error {
+		return &os.PathError{Op: "rename", Path: path, Err: os.ErrPermission}
+	}
+	if results, err := svc.Register(string(TargetClaudeCode)); err != nil || results[0].OK || results[0].Message != errWriteConfig.Error() || readTestConfig(t, path) != before {
+		t.Fatalf("failed write was not isolated: %+v, %v", results, err)
+	}
+}
+
 // --- helpers ---
+
+func registrationFixture(t *testing.T) (string, *Service) {
+	t.Helper()
+	home := t.TempDir()
+	return home, NewWithSeams(
+		func() (string, error) { return filepath.Join(home, "nodeshell"), nil },
+		func() (string, error) { return home, nil },
+	)
+}
+
+func readTestConfig(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func mustMergeCodex(t *testing.T, text string, spec LaunchSpec) string {
+	t.Helper()
+	next, err := mergeCodexTOML(text, spec)
+	if err != nil {
+		t.Fatalf("mergeCodexTOML: %v", err)
+	}
+	return next
+}
 
 func parseTestJSON(t *testing.T, raw string) map[string]any {
 	t.Helper()

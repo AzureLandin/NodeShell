@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"errors"
+	"io"
 	"os"
 
 	"nodeshell/internal/apperror"
@@ -29,18 +30,24 @@ func NewHomeReader(homeDir string) PrivateKeyReader {
 // ReadPrivateKeyFile resolves path to an absolute, symlink-resolved file and
 // requires it to remain inside homeDir. Relative paths resolve against the
 // process working directory (like Electron's path.resolve), never against
-// home; the boundary check rejects any resolution that escapes home. It
-// reads the resolved path, so a symlink swapped after resolution would have
-// to be re-introduced on the resolved path itself. Returns the file content.
+// home. The actual read uses a regular file opened under a pinned home handle.
 func ReadPrivateKeyFile(path, homeDir string) (string, error) {
-	resolved, err := localpathguard.ResolveExisting(path, homeDir)
+	return readPrivateKeyFile(path, homeDir, localpathguard.OpenExisting)
+}
+
+func readPrivateKeyFile(path, homeDir string, open func(string, string) (*os.File, string, os.FileInfo, error)) (string, error) {
+	file, _, info, err := open(path, homeDir)
 	if err != nil {
 		if errors.Is(err, localpathguard.ErrOutsideHome) {
 			return "", &Error{Code: apperror.Unknown, Message: ErrPathOutsideHome.Error()}
 		}
 		return "", &Error{Code: apperror.Unknown, Message: "Private key file is not readable"}
 	}
-	data, err := os.ReadFile(resolved)
+	defer file.Close()
+	if !info.Mode().IsRegular() {
+		return "", &Error{Code: apperror.Unknown, Message: "Private key file is not readable"}
+	}
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return "", &Error{Code: apperror.Unknown, Message: "Private key file is not readable"}
 	}

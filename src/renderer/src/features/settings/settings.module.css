@@ -407,13 +407,7 @@ button.model-id-chip-remove {
   font-size: 11px;
 }
 
-button.model-id-chip-remove:hover:not(:disabled) {
-  color: var(--text-primary);
-  background: var(--bg-hover);
-  border: none;
-  transform: none;
-}
-
+button.model-id-chip-remove:hover:not(:disabled),
 button.model-id-chip-remove:active:not(:disabled) {
   color: var(--text-primary);
   background: var(--bg-hover);
@@ -481,13 +475,7 @@ button.model-id-editor-add-btn {
     border-color var(--dur-fast) var(--ease-snappy);
 }
 
-button.model-id-editor-add-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-  transform: none;
-}
-
+button.model-id-editor-add-btn:hover:not(:disabled),
 button.model-id-editor-add-btn:active:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--border-strong);

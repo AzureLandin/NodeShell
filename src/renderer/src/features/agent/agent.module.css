@@ -27,12 +27,6 @@
   color: var(--text-secondary);
 }
 
-.agent-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .agent-head-action {
   border: none;
   background: transparent;
@@ -48,21 +42,6 @@
 .agent-head-action:disabled {
   opacity: 0.35;
   cursor: default;
-}
-
-.agent-head-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border-radius: var(--radius-button);
-  font-size: 12px;
-}
-
-.agent-head-close:hover:not(:disabled) {
-  background: var(--bg-hover);
 }
 
 .agent-head-menu {

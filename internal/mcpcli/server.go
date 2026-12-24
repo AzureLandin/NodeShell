@@ -8,7 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"nodeshell/internal/apperror"
 )
@@ -34,7 +38,7 @@ const (
 var ErrRequestTooLarge = errors.New("mcpcli: request exceeds the maximum line size")
 
 // rpcMessage is one received JSON-RPC request. ID is preserved as raw bytes
-// so string, number and null ids round-trip untouched; it is nil exactly when
+// so valid string and number ids round-trip untouched; it is nil exactly when
 // the message is a notification (no id member).
 type rpcMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -68,18 +72,56 @@ type rpcError struct {
 type Server struct {
 	rt     *Runtime
 	out    io.Writer
-	outMu  sync.Mutex
 	errOut io.Writer
 	tools  map[string]Tool
 	order  []string
 
-	inflightMu sync.Mutex
-	inflight   map[string]context.CancelFunc
+	inflightMu     sync.Mutex
+	inflight       map[string]context.CancelFunc
+	sessionCalls   map[string]int
+	limits         ServerLimits
+	responseBudget *byteBudget
 }
 
 // NewServer builds a Server over the runtime and streams. The tool catalogue
 // is snapshotted once so tools/list is stable for the session.
+const (
+	DefaultMaxConcurrentCalls        = 32
+	DefaultMaxSessionConcurrentCalls = 8
+	eofToolGracePeriod               = 100 * time.Millisecond
+)
+
+// ServerLimits overrides the normal transport policy for embedding and tests.
+// Non-positive values use the defaults and the process-wide response pool.
+type ServerLimits struct {
+	MaxConcurrentCalls        int
+	MaxSessionConcurrentCalls int
+	ResponseQueueSize         int
+	ResponseBudgetBytes       int
+	MaxResponseBytes          int
+}
+
 func NewServer(rt *Runtime, out io.Writer, errOut io.Writer) *Server {
+	return NewServerWithLimits(rt, out, errOut, ServerLimits{})
+}
+
+func NewServerWithLimits(rt *Runtime, out io.Writer, errOut io.Writer, limits ServerLimits) *Server {
+	if limits.MaxConcurrentCalls <= 0 {
+		limits.MaxConcurrentCalls = DefaultMaxConcurrentCalls
+	}
+	if limits.MaxSessionConcurrentCalls <= 0 {
+		limits.MaxSessionConcurrentCalls = DefaultMaxSessionConcurrentCalls
+	}
+	if limits.ResponseQueueSize <= 0 {
+		limits.ResponseQueueSize = defaultResponseQueue
+	}
+	budget := processResponseBudget
+	if limits.ResponseBudgetBytes > 0 {
+		budget = newByteBudget(limits.ResponseBudgetBytes)
+	}
+	if limits.MaxResponseBytes <= 0 || limits.MaxResponseBytes > budget.max {
+		limits.MaxResponseBytes = budget.max
+	}
 	tools := Tools()
 	order := make([]string, 0, len(tools))
 	byName := make(map[string]Tool, len(tools))
@@ -88,12 +130,15 @@ func NewServer(rt *Runtime, out io.Writer, errOut io.Writer) *Server {
 		order = append(order, t.Name)
 	}
 	return &Server{
-		rt:       rt,
-		out:      out,
-		errOut:   errOut,
-		tools:    byName,
-		order:    order,
-		inflight: map[string]context.CancelFunc{},
+		rt:             rt,
+		out:            out,
+		errOut:         errOut,
+		tools:          byName,
+		order:          order,
+		inflight:       map[string]context.CancelFunc{},
+		sessionCalls:   make(map[string]int),
+		limits:         limits,
+		responseBudget: budget,
 	}
 }
 
@@ -102,51 +147,117 @@ func NewServer(rt *Runtime, out io.Writer, errOut io.Writer) *Server {
 // goroutine so a cancelled ctx unblocks a client that holds stdin open, and
 // so cancel notifications are observed while tools/call is blocked in SSH.
 //
-// On stdin EOF or a read error the serve context is cancelled immediately when
-// a tools/call is in flight; on clean EOF with non-busy or fast-finishing
-// workers, Serve waits for all worker goroutines before cancelling serveCtx.
+// On clean EOF, short tool calls can finish during a brief grace period.
+// Then outstanding calls are cancelled while admitted responses still flush.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
+	toolCtx, cancelTools := context.WithCancel(serveCtx)
+	defer cancelTools()
 
+	q := &outbound{ctx: serveCtx, control: make(chan outboundFrame, controlResponseQueue),
+		tools: make(chan outboundFrame, s.limits.ResponseQueueSize), budget: s.responseBudget, frameLimit: s.limits.MaxResponseBytes}
+	writerDone := make(chan struct{})
+	var writeErr error // published by closing writerDone
+	go func() {
+		defer close(writerDone)
+		if err := q.write(s.out); err != nil && serveCtx.Err() == nil {
+			writeErr = err
+			cancelServe()
+		}
+	}()
+	interrupted := make(chan bool, 1)
+	stopInterrupt := context.AfterFunc(serveCtx, func() { interrupted <- interruptWrite(s.out) })
+	defer stopInterrupt()
 	var wg sync.WaitGroup
 	var writeErrMu sync.Mutex
-	var writeErr error
+	var workerErr error
 	reportWriteErr := func(err error) {
-		if err == nil {
+		if err == nil || serveCtx.Err() != nil {
 			return
 		}
 		writeErrMu.Lock()
-		if writeErr == nil {
-			writeErr = err
+		if workerErr == nil {
+			workerErr = err
 		}
 		writeErrMu.Unlock()
 		cancelServe()
 	}
 
-	lines, readErrCh := s.startReader(in, serveCtx, cancelServe)
-	err := s.serveLoop(serveCtx, &wg, reportWriteErr, lines, readErrCh)
+	lines, readErrCh := s.startReader(in, serveCtx)
+	err := s.serveLoop(toolCtx, q, &wg, reportWriteErr, lines, readErrCh)
+	if err == nil && serveCtx.Err() == nil {
+		// The serve loop has processed the final frame and registered all calls.
+		eofTimer := time.AfterFunc(eofToolGracePeriod, cancelTools)
+		defer eofTimer.Stop()
+	}
 	if err != nil {
-		// Unblock any running tool workers if the loop failed synchronously.
 		cancelServe()
 	}
+	// On clean EOF, normally flush every admitted frame. Still bound the
+	// wait: the client can stop reading stdout even after sending FIN.
+	stopFlush := time.AfterFunc(flushTimeout, cancelServe)
+	defer stopFlush.Stop()
 	wg.Wait()
-	if err != nil {
-		return err
+	close(q.tools)
+	close(q.control)
+	select {
+	case <-writerDone:
+		if err == nil && writeErr != nil {
+			err = s.fail(writeErr)
+		}
+	case <-serveCtx.Done():
+		// Only the writer may still be in Write. Abandon all queued frames;
+		// the writer itself releases the one in its hand when Write returns.
+		select {
+		case supported := <-interrupted:
+			if supported {
+				select {
+				case <-writerDone:
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+		case <-writerDone:
+		case <-time.After(250 * time.Millisecond):
+		}
+		select {
+		case <-writerDone:
+			if err == nil && writeErr != nil {
+				err = s.fail(writeErr)
+			}
+		default:
+		}
 	}
-	writeErrMu.Lock()
-	wErr := writeErr
-	writeErrMu.Unlock()
-	if wErr != nil {
-		return s.fail(wErr)
+	for frame := range q.tools {
+		frame.release()
 	}
-	return nil
+	for range q.control {
+	}
+	if err == nil && workerErr != nil {
+		err = s.fail(workerErr)
+	}
+	return err
+}
+
+func interruptWrite(out io.Writer) bool {
+	if d, ok := out.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if d.SetWriteDeadline(time.Now()) == nil {
+			return true
+		}
+	}
+	// io.PipeWriter has no deadlines, but explicitly supports unblocking
+	// a concurrent write. Do not close arbitrary caller-owned writers.
+	if w, ok := out.(*io.PipeWriter); ok {
+		_ = w.CloseWithError(context.Canceled)
+		return true
+	}
+	return false
 }
 
 // startReader pumps raw records from in on its own goroutine. Closing stdin
 // ends the channel; a read error is also reported on readErrCh (buffered, so
 // reporting never blocks) for the serve loop to fail the session with.
-func (s *Server) startReader(in io.Reader, serveCtx context.Context, cancelServe context.CancelFunc) (<-chan lineResult, <-chan error) {
+func (s *Server) startReader(in io.Reader, serveCtx context.Context) (<-chan lineResult, <-chan error) {
 	lines := make(chan lineResult)
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -154,19 +265,8 @@ func (s *Server) startReader(in io.Reader, serveCtx context.Context, cancelServe
 		br := bufio.NewReader(in)
 		for {
 			line, err := readLine(br, MaxRequestBytes)
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					reportReadError(readErrCh, err)
-				}
-				// Only abort when a tools/call is actually running. A clean
-				// batch EOF (all requests already queued) must not cancel the
-				// call that the main loop is about to finish — but a disconnect
-				// mid-run_command must stop the remote command immediately.
-				s.cancelIfBusy(cancelServe)
-			} else if s.tryHandleCancelled(line) {
-				// Cancelled while tools/call is blocked: do not enqueue, the
-				// handler's request ctx is already cancelled.
-				continue
+			if err != nil && !errors.Is(err, io.EOF) {
+				reportReadError(readErrCh, err)
 			}
 			if !sendLine(serveCtx, lines, lineResult{line: line, err: err}) || err != nil {
 				return
@@ -185,16 +285,6 @@ func reportReadError(ch chan<- error, err error) {
 	}
 }
 
-// cancelIfBusy cancels the serve context only while a tools/call is in flight.
-func (s *Server) cancelIfBusy(cancelServe context.CancelFunc) {
-	s.inflightMu.Lock()
-	busy := len(s.inflight) > 0
-	s.inflightMu.Unlock()
-	if busy {
-		cancelServe()
-	}
-}
-
 // sendLine hands one record to the serve loop, reporting false when the serve
 // context ended first so the reader stops instead of blocking on the send.
 func sendLine(ctx context.Context, lines chan<- lineResult, res lineResult) bool {
@@ -209,7 +299,8 @@ func sendLine(ctx context.Context, lines chan<- lineResult, res lineResult) bool
 // serveLoop consumes reader records until the session ends normally (context
 // cancelled or channel closed, both nil unless a read error is pending) or
 // abnormally (an error returned through fail).
-func (s *Server) serveLoop(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), lines <-chan lineResult, readErrCh <-chan error) error {
+func (s *Server) serveLoop(ctx context.Context, q *outbound, wg *sync.WaitGroup, onWriteErr func(error), lines <-chan lineResult, readErrCh <-chan error) error {
+	initialized := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -218,7 +309,7 @@ func (s *Server) serveLoop(ctx context.Context, wg *sync.WaitGroup, onWriteErr f
 			if !ok {
 				return s.finish(readErrCh)
 			}
-			if err := s.handleFrame(ctx, wg, onWriteErr, r); err != nil {
+			if err := s.handleFrame(ctx, q, wg, onWriteErr, r, &initialized); err != nil {
 				return s.fail(err)
 			}
 			if errors.Is(r.err, io.EOF) {
@@ -239,14 +330,14 @@ func (s *Server) finish(readErrCh <-chan error) error {
 
 // handleFrame applies one reader record: a non-EOF read error fails the
 // session, a blank record is skipped, and a payload is dispatched.
-func (s *Server) handleFrame(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), r lineResult) error {
+func (s *Server) handleFrame(ctx context.Context, q *outbound, wg *sync.WaitGroup, onWriteErr func(error), r lineResult, initialized *bool) error {
 	if r.err != nil && !errors.Is(r.err, io.EOF) {
 		return r.err
 	}
 	if len(r.line) == 0 {
 		return nil
 	}
-	return s.handleLine(ctx, wg, onWriteErr, r.line)
+	return s.handleLine(ctx, q, wg, onWriteErr, r.line, initialized)
 }
 
 // fail logs the reason a session ended abnormally to errOut (never stdout)
@@ -316,38 +407,43 @@ func trimLineEnding(b []byte) []byte {
 	return b
 }
 
-// isBlank reports whether the line is empty or whitespace-only; the SDK skips
-// such lines, so they must not even produce a parse error.
-func isBlank(b []byte) bool {
-	for _, c := range b {
-		if c != ' ' && c != '\t' && c != '\r' {
-			return false
-		}
-	}
-	return true
-}
-
-// rpcIDKey normalises a JSON-RPC id (raw JSON number/string) for the inflight map.
+// rpcIDKey validates an MCP request ID and canonicalizes equivalent encodings.
+// Use the exact decimal coefficient for numeric keys to preserve large IDs.
 func rpcIDKey(id json.RawMessage) string {
-	return string(bytes.TrimSpace(id))
-}
-
-// tryHandleCancelled handles notifications/cancelled on the reader goroutine
-// so an in-flight tools/call (blocked in the main loop) can be aborted. Returns
-// true when the line was a cancel notification (consumed, not enqueued).
-func (s *Server) tryHandleCancelled(line []byte) bool {
-	if isBlank(line) || !bytes.Contains(line, []byte("notifications/cancelled")) {
-		return false
+	if len(id) == 0 || len(id) > 4096 {
+		return ""
 	}
-	var msg rpcMessage
-	if err := json.Unmarshal(line, &msg); err != nil {
-		return false
+	if id[0] == '"' {
+		var value string
+		if json.Unmarshal(id, &value) != nil {
+			return ""
+		}
+		return "s:" + value
 	}
-	if msg.JSONRPC != "2.0" || msg.Method != "notifications/cancelled" || len(msg.ID) != 0 {
-		return false
+	if id[0] != '-' && (id[0] < '0' || id[0] > '9') {
+		return ""
 	}
-	s.handleCancelled(msg.Params)
-	return true
+	number := strings.ToLower(string(id))
+	if _, err := strconv.ParseFloat(number, 64); err != nil {
+		return ""
+	}
+	mantissa, exponent, hasExponent := strings.Cut(number, "e")
+	var power big.Int
+	if hasExponent {
+		power.SetString(exponent, 10) // The JSON decoder validated the syntax.
+	}
+	mantissa, negative := strings.CutPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return "n:0"
+	}
+	coefficient := strings.TrimRight(digits, "0")
+	power.Add(&power, big.NewInt(int64(len(digits)-len(coefficient)-len(fraction))))
+	if negative {
+		coefficient = "-" + coefficient
+	}
+	return "n:" + coefficient + "e" + power.String()
 }
 
 // handleCancelled aborts the in-flight request named by params.requestId.
@@ -360,6 +456,9 @@ func (s *Server) handleCancelled(params json.RawMessage) {
 		return
 	}
 	key := rpcIDKey(p.RequestID)
+	if key == "" {
+		return
+	}
 	s.inflightMu.Lock()
 	cancel := s.inflight[key]
 	s.inflightMu.Unlock()
@@ -369,7 +468,7 @@ func (s *Server) handleCancelled(params json.RawMessage) {
 }
 
 // handleLine parses and dispatches one request line.
-func (s *Server) handleLine(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), line []byte) error {
+func (s *Server) handleLine(ctx context.Context, q *outbound, wg *sync.WaitGroup, onWriteErr func(error), line []byte, initialized *bool) error {
 	trimmed := bytes.TrimLeft(line, " \t\r")
 	if len(trimmed) == 0 {
 		return nil
@@ -377,42 +476,58 @@ func (s *Server) handleLine(ctx context.Context, wg *sync.WaitGroup, onWriteErr 
 	if trimmed[0] != '{' {
 		var probe any
 		if err := json.Unmarshal(trimmed, &probe); err != nil {
-			return s.writeError(nil, -32700, "Parse error")
+			return q.writeError(nil, -32700, "Parse error")
 		}
-		return s.writeError(nil, -32600, "Invalid Request")
+		return q.writeError(nil, -32600, "Invalid Request")
 	}
 	var msg rpcMessage
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) {
-			return s.writeError(nil, -32600, "Invalid Request")
+			return q.writeError(nil, -32600, "Invalid Request")
 		}
-		return s.writeError(nil, -32700, "Parse error")
+		return q.writeError(nil, -32700, "Parse error")
 	}
 	if msg.JSONRPC != "2.0" || msg.Method == "" {
-		return s.writeError(nil, -32600, "Invalid Request")
+		return q.writeError(nil, -32600, "Invalid Request")
 	}
 	if len(msg.ID) == 0 {
-		// Notifications never get a response; cancel was handled on the reader.
+		if msg.Method == "notifications/cancelled" {
+			s.handleCancelled(msg.Params)
+		}
 		return nil
 	}
-	return s.handleRequest(ctx, wg, onWriteErr, msg)
+	key := rpcIDKey(msg.ID)
+	if key == "" {
+		return q.writeError(nil, -32600, "Invalid Request: invalid id")
+	}
+	return s.handleRequest(ctx, q, wg, onWriteErr, msg, key, initialized)
 }
 
 // handleRequest dispatches one request with an id. Unknown methods are
 // spec-correct JSON-RPC -32601 (the MCP SDK conflates this with -32602).
-func (s *Server) handleRequest(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), msg rpcMessage) error {
+func (s *Server) handleRequest(ctx context.Context, q *outbound, wg *sync.WaitGroup, onWriteErr func(error), msg rpcMessage, key string, initialized *bool) error {
 	switch msg.Method {
 	case "initialize":
-		return s.handleInitialize(msg.ID)
+		if err := s.handleInitialize(q, msg.ID); err != nil {
+			return err
+		}
+		*initialized = true
+		return nil
 	case "ping":
-		return s.writeResult(msg.ID, map[string]any{})
+		return q.writeResult(msg.ID, map[string]any{})
 	case "tools/list":
-		return s.handleToolsList(msg.ID)
+		if !*initialized {
+			return q.writeError(msg.ID, -32002, "Server is not initialized")
+		}
+		return s.handleToolsList(q, msg.ID)
 	case "tools/call":
-		return s.handleToolsCall(ctx, wg, onWriteErr, msg.ID, msg.Params)
+		if !*initialized {
+			return q.writeError(msg.ID, -32002, "Server is not initialized")
+		}
+		return s.handleToolsCall(ctx, q, wg, onWriteErr, msg.ID, msg.Params, key)
 	default:
-		return s.writeError(msg.ID, -32601, "Method not found")
+		return q.writeError(msg.ID, -32601, "Method not found")
 	}
 }
 
@@ -420,8 +535,8 @@ func (s *Server) handleRequest(ctx context.Context, wg *sync.WaitGroup, onWriteE
 // server capabilities. The client's requested version is ignored for the
 // outcome: an unsupported request is answered with the latest supported
 // version, and the response always carries that version.
-func (s *Server) handleInitialize(id json.RawMessage) error {
-	return s.writeResult(id, map[string]any{
+func (s *Server) handleInitialize(q *outbound, id json.RawMessage) error {
+	return q.writeResult(id, map[string]any{
 		"protocolVersion": ProtocolVersion,
 		"capabilities": map[string]any{
 			"tools": map[string]any{"listChanged": false},
@@ -435,12 +550,12 @@ func (s *Server) handleInitialize(id json.RawMessage) error {
 
 // handleToolsList returns the full catalogue in registration order (no
 // pagination; a cursor param is ignored).
-func (s *Server) handleToolsList(id json.RawMessage) error {
+func (s *Server) handleToolsList(q *outbound, id json.RawMessage) error {
 	tools := make([]Tool, 0, len(s.order))
 	for _, name := range s.order {
 		tools = append(tools, s.tools[name])
 	}
-	return s.writeResult(id, map[string]any{"tools": tools})
+	return q.writeResult(id, map[string]any{"tools": tools})
 }
 
 // handleToolsCall dispatches one tool invocation concurrently. Parameter
@@ -453,28 +568,45 @@ func (s *Server) handleToolsList(id json.RawMessage) error {
 // A per-request context is registered so notifications/cancelled (and serve
 // shutdown / stdin EOF) can abort the remote SSH exec. When that context is
 // cancelled, no JSON-RPC response is written (MCP cancellation rules).
-func (s *Server) handleToolsCall(ctx context.Context, wg *sync.WaitGroup, onWriteErr func(error), id json.RawMessage, params json.RawMessage) error {
+func (s *Server) handleToolsCall(ctx context.Context, q *outbound, wg *sync.WaitGroup, onWriteErr func(error), id json.RawMessage, params json.RawMessage, key string) error {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil || p.Name == "" {
-		return s.writeError(id, -32602, "Invalid params")
+		return q.writeError(id, -32602, "Invalid params")
 	}
 	if _, ok := s.tools[p.Name]; !ok {
-		return s.writeError(id, -32602, "Unknown tool: "+p.Name)
+		return q.writeError(id, -32602, "Unknown tool: "+p.Name[:min(len(p.Name), 256)])
 	}
 	args := map[string]any{}
 	if len(p.Arguments) > 0 {
-		if err := json.Unmarshal(p.Arguments, &args); err != nil {
-			return s.writeError(id, -32602, "Invalid params")
+		dec := json.NewDecoder(bytes.NewReader(p.Arguments))
+		dec.UseNumber()
+		if err := dec.Decode(&args); err != nil {
+			return q.writeError(id, -32602, "Invalid params")
 		}
 	}
 
-	reqCtx, cancel := context.WithCancel(ctx)
-	key := rpcIDKey(id)
+	sessionID, _ := args["sessionId"].(string)
 	s.inflightMu.Lock()
+	var reason string
+	if _, duplicate := s.inflight[key]; duplicate {
+		reason = "Request id is already in flight"
+	} else if len(s.inflight) >= s.limits.MaxConcurrentCalls {
+		reason = "Global tool concurrency limit reached"
+	} else if sessionID != "" && s.sessionCalls[sessionID] >= s.limits.MaxSessionConcurrentCalls {
+		reason = "Session tool concurrency limit reached"
+	}
+	if reason != "" {
+		s.inflightMu.Unlock()
+		return q.writeResult(id, toolErrorResult(&Error{Code: apperror.Unknown, Message: reason}))
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
 	s.inflight[key] = cancel
+	if sessionID != "" {
+		s.sessionCalls[sessionID]++
+	}
 	s.inflightMu.Unlock()
 
 	wg.Add(1)
@@ -484,23 +616,20 @@ func (s *Server) handleToolsCall(ctx context.Context, wg *sync.WaitGroup, onWrit
 			cancel()
 			s.inflightMu.Lock()
 			delete(s.inflight, key)
+			if sessionID != "" {
+				if s.sessionCalls[sessionID] == 1 {
+					delete(s.sessionCalls, sessionID)
+				} else {
+					s.sessionCalls[sessionID]--
+				}
+			}
 			s.inflightMu.Unlock()
 		}()
-
-		result, err := s.rt.Call(reqCtx, p.Name, args)
-		if reqCtx.Err() != nil {
-			// Cancelled by notifications/cancelled or transport shutdown — do not
-			// respond (MCP: receivers SHOULD free resources and not send a result).
-			return
-		}
-		var writeErr error
-		if err != nil {
-			writeErr = s.writeResult(id, toolErrorResult(err))
-		} else {
-			writeErr = s.writeResult(id, textResult(result))
-		}
-		if writeErr != nil && onWriteErr != nil {
-			onWriteErr(writeErr)
+		scope := &captureScope{}
+		defer scope.close()
+		result, err := s.rt.Call(context.WithValue(reqCtx, captureScopeKey{}, scope), p.Name, args)
+		if reqCtx.Err() == nil {
+			onWriteErr(q.queueTool(reqCtx, id, result, err))
 		}
 	}()
 	return nil
@@ -538,30 +667,12 @@ func toolErrorResult(err error) map[string]any {
 // formatToolError renders "CODE: message" for coded errors and the bare
 // message otherwise (TS formatError parity).
 func formatToolError(err error) string {
+	var exitErr *CommandExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.Output
+	}
 	if code := apperror.CodeOf(err); code != "" {
 		return code + ": " + err.Error()
 	}
 	return err.Error()
-}
-
-func (s *Server) writeResult(id json.RawMessage, result any) error {
-	return s.write(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
-}
-
-func (s *Server) writeError(id json.RawMessage, code int, message string) error {
-	return s.write(rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: message}})
-}
-
-// write serialises one response as a single JSON line. A nil id (a request
-// whose id could not be recovered) is written as null per JSON-RPC 2.0.
-func (s *Server) write(resp rpcResponse) error {
-	b, err := json.Marshal(resp)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	s.outMu.Lock()
-	_, err = s.out.Write(b)
-	s.outMu.Unlock()
-	return err
 }

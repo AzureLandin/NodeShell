@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { TunnelPanel } from '../../src/renderer/src/features/tunnels'
 import type { Tunnel, TunnelListener } from '../../src/shared/types'
 import { deferred } from '../support/deferred'
-import { installFakeApi, renderWithI18n } from '../support/helpers'
+import { createTestI18n, installFakeApi, renderWithI18n } from '../support/helpers'
 
 const listeners = [
   { bind: '127.0.0.1', port: 3000 },
@@ -113,5 +113,22 @@ describe('port forwarding request lifetime', () => {
     fireEvent.click(button)
     expect(fake.mocks.tunnels.start).toHaveBeenCalledTimes(1)
     expect(await screen.findByText('127.0.0.1:3000')).toBeInTheDocument()
+  })
+
+  it('does not re-run remote discovery when the UI language changes', async () => {
+    const fake = installFakeApi()
+    fake.mocks.tunnels.discover.mockResolvedValue(listeners)
+    const i18n = createTestI18n()
+    renderWithI18n(<TunnelPanel activeSessionId="s1" connected />, i18n)
+    await waitFor(() => expect(fake.mocks.tunnels.discover).toHaveBeenCalledTimes(1))
+    expect(fake.mocks.tunnels.list).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await i18n.changeLanguage('zh')
+    })
+    await act(async () => {})
+
+    expect(fake.mocks.tunnels.discover).toHaveBeenCalledTimes(1)
+    expect(fake.mocks.tunnels.list).toHaveBeenCalledTimes(1)
   })
 })

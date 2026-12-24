@@ -18,7 +18,6 @@ export interface SftpCodeEditorProps {
   readOnly?: boolean
   'aria-label'?: string
   onChange: (value: string) => void
-  onReady?: (view: EditorView) => void
 }
 
 function isDarkTheme(): boolean {
@@ -84,8 +83,7 @@ export function SftpCodeEditor({
   filename,
   readOnly = false,
   'aria-label': ariaLabel,
-  onChange,
-  onReady
+  onChange
 }: SftpCodeEditorProps): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -125,7 +123,6 @@ export function SftpCodeEditor({
       })
     })
     viewRef.current = view
-    onReady?.(view)
     view.focus()
 
     const observer = new MutationObserver(() => {

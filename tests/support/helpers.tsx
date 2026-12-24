@@ -84,10 +84,18 @@ export interface ApiMocks {
   dialog: MockGroup<ElectronApi['dialog']>
 }
 
-export type FakeApi = { api: ElectronApi; mocks: ApiMocks }
+export interface FakeApi {
+  api: ElectronApi
+  mocks: ApiMocks
+}
+
+// Mirrors the real EventMultiplexer: each fake onClosed keeps its own live
+// subscriber set so events fan out and unsubscribes stop delivery.
+const sessionClosedSubscribers = new WeakMap<object, Set<(event: SessionClosedEvent) => void>>()
 
 /** ElectronApi-shaped fake; `mocks` mirrors the api tree with vi.fn()s. */
 export function createFakeApi(): FakeApi {
+  const closedSubscribers = new Set<(event: SessionClosedEvent) => void>()
   const mocks = {
     hosts: { list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn() },
     sessions: {
@@ -97,7 +105,15 @@ export function createFakeApi(): FakeApi {
       disconnect: vi.fn(),
       cancelConnect: vi.fn(),
       onData: vi.fn(() => () => undefined),
-      onClosed: vi.fn(() => () => undefined),
+      onClosed: vi.fn((cb: (event: SessionClosedEvent) => void): (() => void) => {
+        closedSubscribers.add(cb)
+        let cancelled = false
+        return () => {
+          if (cancelled) return
+          cancelled = true
+          closedSubscribers.delete(cb)
+        }
+      }),
       onError: vi.fn(() => () => undefined)
     },
     settings: { get: vi.fn(), set: vi.fn() },
@@ -173,6 +189,8 @@ export function createFakeApi(): FakeApi {
     },
     dialog: { openPrivateKeyFile: vi.fn() }
   }
+
+  sessionClosedSubscribers.set(mocks.sessions.onClosed, closedSubscribers)
 
   const api = {
     hosts: mocks.hosts,
@@ -261,7 +279,15 @@ export function emitSessionEvent(
   kind: SessionEventKind,
   payload: SessionEventPayload
 ): void {
-  const key = kind === 'data' ? 'onData' : kind === 'closed' ? 'onClosed' : 'onError'
+  if (kind === 'closed') {
+    const subscribers = sessionClosedSubscribers.get(fake.mocks.sessions.onClosed)
+    if (!subscribers || subscribers.size === 0) {
+      throw new Error('emitSessionEvent: onClosed never subscribed')
+    }
+    for (const cb of [...subscribers]) cb(payload as SessionClosedEvent)
+    return
+  }
+  const key = kind === 'data' ? 'onData' : 'onError'
   const cb = fake.mocks.sessions[key].mock.calls[0]?.[0] as
     ((p: SessionEventPayload) => void) | undefined
   if (!cb) throw new Error(`emitSessionEvent: ${key} never subscribed`)

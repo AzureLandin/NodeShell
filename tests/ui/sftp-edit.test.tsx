@@ -70,7 +70,7 @@ async function renderExpandedPanel(): Promise<
 }
 
 describe('SftpPanel text editing', () => {
-  it('shows Edit in the context menu for any file, and opens the editor on double-click for text', async () => {
+  it('shows Edit in the context menu for a text file, and opens the editor on double-click', async () => {
     const { fake } = await renderExpandedPanel()
     fake.mocks.sftp.readText.mockResolvedValue({
       path: '/home/user/readme.md',
@@ -106,25 +106,43 @@ describe('SftpPanel text editing', () => {
     expect(fake.mocks.sftp.readText).not.toHaveBeenCalled()
   })
 
-  it('opens the editor from the context menu for any file format', async () => {
+  it('opens the editor from the context menu for a text file', async () => {
     const { fake } = await renderExpandedPanel()
     fake.mocks.sftp.readText.mockResolvedValue({
-      path: '/home/user/photo.png',
-      content: 'PNG'
+      path: '/home/user/readme.md',
+      content: 'hello'
     })
 
-    fireEvent.contextMenu(screen.getByText('photo.png').closest('li') as HTMLElement)
+    fireEvent.contextMenu(screen.getByText('readme.md').closest('li') as HTMLElement)
     expect(screen.getByRole('menuitem', { name: 'Edit' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
 
     await waitFor(() =>
-      expect(fake.mocks.sftp.readText).toHaveBeenCalledWith('s1', '/home/user/photo.png')
+      expect(fake.mocks.sftp.readText).toHaveBeenCalledWith('s1', '/home/user/readme.md')
     )
-    expect(await screen.findByDisplayValue('PNG')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('hello')).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
     await waitFor(() =>
       expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement)
     )
+  })
+
+  it('does not open binary files from the context menu or on double-click', async () => {
+    const { fake } = await renderExpandedPanel()
+
+    fireEvent.contextMenu(screen.getByText('photo.png').closest('li') as HTMLElement)
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).not.toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Download' })).toBeInTheDocument()
+    fireEvent.doubleClick(screen.getByText('photo.png'))
+
+    await waitFor(() =>
+      expect(fake.mocks.transfer.chooseDownloadTarget).toHaveBeenCalledWith(
+        's1',
+        '/home/user/photo.png',
+        'photo.png'
+      )
+    )
+    expect(fake.mocks.sftp.readText).not.toHaveBeenCalled()
   })
 
   it('refuses to open files over the 512KiB GUI cap', async () => {
@@ -178,7 +196,7 @@ describe('SftpTextEditorModal', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
-      expect(fake.mocks.sftp.writeText).toHaveBeenCalledWith('s1', 'a.py', 'print(2)')
+      expect(fake.mocks.sftp.writeText).toHaveBeenCalledWith('s1', '/home/user/a.py', 'print(2)')
     )
     await waitFor(() =>
       expect(screen.getByRole('heading', { name: 'Edit a.py' })).toBeInTheDocument()
@@ -307,6 +325,71 @@ describe('SftpTextEditorModal', () => {
       fireEvent.keyDown(window, { key: 's', ctrlKey: true })
     })
 
-    await waitFor(() => expect(fake.mocks.sftp.writeText).toHaveBeenCalledWith('s1', 'a.py', 'ab'))
+    await waitFor(() =>
+      expect(fake.mocks.sftp.writeText).toHaveBeenCalledWith('s1', '/home/user/a.py', 'ab')
+    )
+  })
+
+  it('does nothing with Ctrl+S while the discard confirmation is open', async () => {
+    const fake = installFakeApi()
+    fake.mocks.sftp.readText.mockResolvedValue({
+      path: '/home/user/a.py',
+      content: 'a'
+    })
+    fake.mocks.sftp.writeText.mockResolvedValue({ path: '/home/user/a.py' })
+    const user = userEvent.setup()
+
+    renderWithI18n(
+      <SftpTextEditorModal
+        sessionId="s1"
+        target={{ name: 'a.py', remotePath: 'a.py' }}
+        onClose={vi.fn()}
+      />
+    )
+
+    const textarea = await screen.findByDisplayValue('a')
+    await user.type(textarea, 'b')
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(
+      await screen.findByText('You have unsaved changes. Close without saving?')
+    ).toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 's', ctrlKey: true })
+    })
+
+    expect(fake.mocks.sftp.writeText).not.toHaveBeenCalled()
+    expect(screen.getByText('You have unsaved changes. Close without saving?')).toBeInTheDocument()
+  })
+
+  it('writes to the resolved path returned by readText', async () => {
+    const fake = installFakeApi()
+    fake.mocks.sftp.readText.mockResolvedValue({
+      path: '/home/user/real-target.py',
+      content: 'original'
+    })
+    fake.mocks.sftp.writeText.mockResolvedValue({ path: '/home/user/real-target.py' })
+    const user = userEvent.setup()
+
+    renderWithI18n(
+      <SftpTextEditorModal
+        sessionId="s1"
+        target={{ name: 'link.py', remotePath: 'link.py' }}
+        onClose={vi.fn()}
+      />
+    )
+
+    const textarea = await screen.findByDisplayValue('original')
+    fireEvent.change(textarea, { target: { value: 'changed' } })
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(fake.mocks.sftp.writeText).toHaveBeenCalledWith(
+        's1',
+        '/home/user/real-target.py',
+        'changed'
+      )
+    )
+    expect(screen.getByText('/home/user/real-target.py')).toBeInTheDocument()
   })
 })

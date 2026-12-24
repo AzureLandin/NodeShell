@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { SidebarPanel } from '../../src/renderer/src/app/SidebarPanel'
+import { ErrorBoundary } from '../../src/renderer/src/ui/ErrorBoundary'
+import i18n from '../../src/renderer/src/i18n'
 import type { MonitorSnapshot, MonitorUpdateEvent } from '../../src/shared/types'
 import { installFakeApi, renderWithI18n } from '../support/helpers'
 
@@ -13,7 +15,7 @@ describe('SidebarPanel tabs', () => {
 
     renderWithI18n(<SidebarPanel activeSessionId="s1" activeSessionTitle="prod-web" connected />)
 
-    const tablist = screen.getByRole('tablist', { name: 'App' })
+    const tablist = screen.getByRole('tablist', { name: 'Workspace panels' })
     const monitorTab = within(tablist).getByRole('tab', { name: 'Monitor' })
     const portsTab = within(tablist).getByRole('tab', { name: 'Ports' })
     const monitorPanel = screen.getByRole('tabpanel', { name: 'Monitor' })
@@ -65,7 +67,7 @@ describe('SidebarPanel tabs', () => {
       <SidebarPanel activeSessionId="s1" activeSessionTitle="prod-web" connected />
     )
 
-    const tablist = screen.getByRole('tablist', { name: 'App' })
+    const tablist = screen.getByRole('tablist', { name: 'Workspace panels' })
     const monitorTab = within(tablist).getByRole('tab', { name: 'Monitor' })
     const portsTab = within(tablist).getByRole('tab', { name: 'Ports' })
     await waitFor(() => expect(fake.mocks.monitor.onUpdate).toHaveBeenCalledTimes(1))
@@ -106,5 +108,28 @@ describe('SidebarPanel tabs', () => {
 
     unmount()
     expect(unsubscribe).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ErrorBoundary', () => {
+  it('renders localized copy in an alert with a retry control', async () => {
+    const previousLanguage = i18n.language
+    await i18n.changeLanguage('en')
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    function Boom(): React.JSX.Element {
+      throw new Error('boom')
+    }
+
+    renderWithI18n(
+      <ErrorBoundary>
+        <Boom />
+      </ErrorBoundary>
+    )
+
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('Something went wrong: boom')
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    consoleError.mockRestore()
+    await i18n.changeLanguage(previousLanguage)
   })
 })

@@ -1,6 +1,6 @@
 import styles from './agent.module.css'
 import { bindStyles } from '../../ui/class-names'
-import type { MouseEvent } from 'react'
+import { memo, type MouseEvent } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -58,7 +58,15 @@ const components: Components = {
   }
 }
 
-export function AgentMarkdown({ text }: { text: string }): React.JSX.Element {
+/**
+ * Memoized so completed turns are not re-parsed on every streamed delta: only
+ * the assistant entry whose `text` changed re-renders its Markdown tree.
+ */
+export const AgentMarkdown = memo(function AgentMarkdown({
+  text
+}: {
+  text: string
+}): React.JSX.Element {
   return (
     <div className={classes('agent-md')}>
       <Markdown
@@ -72,4 +80,4 @@ export function AgentMarkdown({ text }: { text: string }): React.JSX.Element {
       </Markdown>
     </div>
   )
-}
+})

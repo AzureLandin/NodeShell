@@ -2,7 +2,7 @@ import { Field } from '@base-ui/react/field'
 import type { ReactNode } from 'react'
 import './forms.css'
 
-export interface FormFieldProps extends Omit<Field.Root.Props, 'children'> {
+interface FormFieldProps extends Omit<Field.Root.Props, 'children'> {
   /** Visible field label. */
   label: ReactNode
   /** The control(s) the label points at. */
@@ -49,7 +49,7 @@ export function FormField({
   )
 }
 
-export interface FormFieldErrorProps extends Field.Error.Props {
+interface FormFieldErrorProps extends Field.Error.Props {
   children: ReactNode
 }
 
@@ -59,7 +59,7 @@ export interface FormFieldErrorProps extends Field.Error.Props {
  * `role="alert"` keeps the message announced the same way the previous
  * hand-written `<p role="alert">` blocks were.
  */
-export function FormFieldError({ children, ...props }: FormFieldErrorProps): React.JSX.Element {
+function FormFieldError({ children, ...props }: FormFieldErrorProps): React.JSX.Element {
   return (
     <Field.Error className="form-inline-error" role="alert" {...props}>
       {children}
@@ -67,7 +67,7 @@ export function FormFieldError({ children, ...props }: FormFieldErrorProps): Rea
   )
 }
 
-export interface FormFieldRootProps extends Omit<Field.Root.Props, 'children'> {
+interface FormFieldRootProps extends Omit<Field.Root.Props, 'children'> {
   /** The control(s) the field tracks. */
   children: ReactNode
 }

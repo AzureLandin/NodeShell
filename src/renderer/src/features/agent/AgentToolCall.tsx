@@ -47,7 +47,7 @@ export function AgentToolCall({
   const label = `${verb} ${summary}${ok ? '' : ` (${t('agent.toolFailed')})`}`
 
   return (
-    <div className={classes(`agent-tool${ok ? '' : ' is-failed'}${open ? ' is-open' : ''}`)}>
+    <div className={classes(`agent-tool${ok ? '' : ' is-failed'}`)}>
       <button
         type="button"
         className={classes('agent-tool-head')}

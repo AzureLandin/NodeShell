@@ -1,8 +1,6 @@
 {
   "hosts": {
-    "title": "主机",
     "new": "新建主机",
-    "empty": "暂无主机",
     "connect": "连接",
     "edit": "编辑",
     "delete": "删除",
@@ -32,7 +30,6 @@
     "browse": "浏览",
     "cancel": "取消",
     "save": "保存",
-    "create": "创建",
     "createAndConnect": "创建并连接",
     "saving": "保存中…"
   },
@@ -84,10 +81,15 @@
     "confirm": "确定",
     "cancel": "取消"
   },
+  "app": {
+    "errorTitle": "界面出错",
+    "retry": "重试"
+  },
   "settings": {
     "open": "设置",
     "title": "设置",
     "back": "返回",
+    "saveFailed": "保存设置失败",
     "navGeneral": "通用",
     "navGeneralHint": "语言、外观、终端与权限。",
     "navAgent": "Agent",
@@ -102,7 +104,6 @@
     "terminal": "终端",
     "fontFamily": "字体",
     "fontSize": "字号",
-    "mcp": "MCP",
     "mcpIdleTimeout": "会话空闲超时（分钟）",
     "mcpMaxSessions": "最大同时会话数",
     "mcpHint": "控制 Agent 通过 MCP 连接 SSH 时的空闲断开与并发上限。工具确认与内置助手的权限策略分开。",
@@ -182,20 +183,9 @@
     "permissionAllow": "允许",
     "permissionDeny": "拒绝"
   },
-  "about": {
-    "open": "关于",
-    "title": "关于 NodeShell",
-    "version": "版本 {{version}}",
-    "tagline": "桌面 SSH 客户端：终端、SFTP、监控与 MCP。",
-    "author": "作者",
-    "license": "开源协议",
-    "licenseNote": "本项目采用 MIT 协议开源，可自由使用、修改与分发。",
-    "back": "返回设置"
-  },
   "sidebar": {
-    "placeholderTitle": "监控",
-    "placeholderBody": "此处将用于系统监控等信息，敬请期待。",
-    "railLabel": "应用"
+    "railLabel": "应用",
+    "tabsLabel": "侧栏面板"
   },
   "agent": {
     "title": "Agent",
@@ -218,9 +208,7 @@
     "toolRead": "读取",
     "toolListed": "列出",
     "toolWrote": "写入",
-    "toolCalled": "{{name}}",
-    "you": "我",
-    "assistant": "Agent"
+    "toolCalled": "{{name}}"
   },
   "permission": {
     "title": "需要许可",
@@ -240,9 +228,7 @@
     "title": "监控",
     "hide": "隐藏监控",
     "show": "显示监控",
-    "needSession": "连接会话后显示远程 CPU、内存与网络。",
     "unavailable": "当前主机暂不支持监控（需 Linux /proc）。",
-    "sampling": "采样中…",
     "cpu": "CPU",
     "memory": "内存",
     "swap": "交换",
@@ -260,7 +246,6 @@
     "headerTitle": "端口映射",
     "connected": "已连接",
     "disconnected": "未连接",
-    "needSession": "连接会话后可将远程监听端口映射到本机。",
     "unconnectedTitle": "尚未连接会话",
     "unconnectedHint": "连接会话后可发现远程监听端口并建立映射",
     "refresh": "刷新",
@@ -270,7 +255,6 @@
     "copy": "复制",
     "copied": "已复制",
     "open": "打开",
-    "empty": "未发现正在监听的 TCP 端口。",
     "emptyTitle": "暂无可映射端口",
     "emptyHint": "刷新后将重新检测远程服务监听端口",
     "loading": "正在检测远程端口…",
@@ -318,10 +302,6 @@
     "dropToUpload": "松开以上传到当前目录",
     "dropFilesOnly": "仅支持拖入文件（不支持文件夹）",
     "download": "下载",
-    "downloading": "下载中",
-    "uploading": "上传中",
-    "downloadDone": "下载完成",
-    "uploadDone": "上传完成",
     "mkdir": "新建文件夹",
     "rename": "重命名",
     "delete": "删除",
@@ -359,9 +339,14 @@
     "upload": "上传",
     "download": "下载",
     "cancel": "取消",
+    "loadFailed": "加载传输任务失败",
+    "cancelFailed": "取消传输失败",
     "retry": "重试",
+    "retrying": "正在重试…",
+    "retryFailed": "重试传输失败",
     "clear": "清除",
-    "speed": "{{speed}}",
+    "clearFailed": "清除传输任务失败",
+    "clearCompletedFailed": "清除已完成传输任务失败",
     "eta": "剩余 {{eta}}",
     "calculating": "计算中…",
     "almostDone": "即将完成",

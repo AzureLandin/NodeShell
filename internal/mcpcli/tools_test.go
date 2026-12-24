@@ -20,7 +20,7 @@ import (
 var schemaLiterals = map[string]string{
 	"list_hosts":         `{"type":"object"}`,
 	"list_sessions":      `{"type":"object"}`,
-	"connect_host":       `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"hostId":{"type":"string","description":"Host id from list_hosts"},"password":{"description":"Override password if not saved","type":"string"},"acceptHostKey":{"description":"Accept and store a new or changed host key. Default false — set true only after verifying the fingerprint.","type":"boolean"}},"required":["hostId"]}`,
+	"connect_host":       `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"hostId":{"type":"string","description":"Host id from list_hosts"},"password":{"description":"Override password if not saved","type":"string"},"acceptHostKey":{"description":"Accept and store a new or changed host key. Default false — set true only after verifying the fingerprint.","type":"boolean"},"expectedFingerprint":{"description":"Verified fingerprint, required when acceptHostKey is true. Accepts SHA256:... or bare base64.","type":"string"}},"required":["hostId"]}`,
 	"disconnect_session": `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"}},"required":["sessionId"]}`,
 	"run_command":        `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"command":{"type":"string","description":"Shell command to execute"},"directory":{"type":"string","description":"Working directory for command execution"},"timeoutMs":{"type":"integer","exclusiveMinimum":0,"maximum":300000},"maxOutputBytes":{"type":"integer","exclusiveMinimum":0,"maximum":104857600,"description":"Maximum combined stdout/stderr bytes to capture (default 10485760)"}},"required":["sessionId","command"]}`,
 	"sftp_list":          `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string"},"path":{"description":"Remote directory path (absolute or relative)","type":"string"}},"required":["sessionId"]}`,
@@ -136,7 +136,7 @@ func TestCallConnectHost(t *testing.T) {
 	rt := newTestRuntime(2, time.Minute, m, &fakeSFTP{}, nil)
 
 	got, err := rt.Call(context.Background(), "connect_host", map[string]any{
-		"hostId": "h1", "password": "secret", "acceptHostKey": true, "extra": "x",
+		"hostId": "h1", "password": "secret", "acceptHostKey": true, "expectedFingerprint": "SHA256:AbCd=", "extra": "x",
 	})
 	if err != nil {
 		t.Fatalf("Call(connect_host): %v", err)
@@ -149,7 +149,7 @@ func TestCallConnectHost(t *testing.T) {
 		t.Fatalf("connect_host result = %+v", res)
 	}
 	_, opts, _ := m.snapshot()
-	if opts.Password != "secret" || !opts.AcceptHostKey {
+	if opts.Password != "secret" || !opts.AcceptHostKey || opts.ExpectedFingerprint != "SHA256:AbCd=" {
 		t.Fatalf("manager options = %+v", opts)
 	}
 
@@ -572,7 +572,7 @@ func TestCallSftpListChdirFalse(t *testing.T) {
 	if len(sf.chdirs) != 1 || sf.chdirs[0] != "docs" {
 		t.Fatalf("external Call must ignore args[chdir] and still Chdir, got %v", sf.chdirs)
 	}
-	if len(sf.lists) != 2 || sf.lists[1] != "" {
+	if len(sf.lists) != 2 || sf.lists[1] != "/home/user" {
 		t.Fatalf("default chdir must List cwd after Chdir, got %v", sf.lists)
 	}
 }
@@ -719,6 +719,63 @@ func TestCallPhase2ArgValidation(t *testing.T) {
 	} {
 		if _, err := rt.Call(context.Background(), "run_command", args); err != nil {
 			t.Fatalf("run_command valid args %v failed: %v", args, err)
+		}
+	}
+}
+
+func TestCallConnectHostRequiresVerifiedFingerprint(t *testing.T) {
+	for _, tc := range []map[string]any{
+		{"acceptHostKey": true},
+		{"acceptHostKey": true, "expectedFingerprint": "  "},
+		{"expectedFingerprint": "  sHa256:  "},
+		{"expectedFingerprint": ""},
+		{"expectedFingerprint": 42},
+	} {
+		tc["hostId"] = "h1"
+		m := newFakeManager()
+		rt := newTestRuntime(2, time.Minute, m, &fakeSFTP{}, nil)
+		if _, err := rt.Call(context.Background(), "connect_host", tc); err == nil || !strings.Contains(err.Error(), "expectedFingerprint") {
+			t.Fatalf("arguments %v: %v", tc, err)
+		}
+		if _, opts, _ := m.snapshot(); opts != (sessions.ConnectOptions{}) {
+			t.Fatal("reached connection manager")
+		}
+	}
+	for _, fp := range []string{"AbCd=", "SHA256:AbCd="} {
+		for _, accept := range []bool{true, false} {
+			m := newFakeManager()
+			rt := newTestRuntime(2, time.Minute, m, &fakeSFTP{}, nil)
+			_, err := rt.Call(context.Background(), "connect_host", map[string]any{"hostId": "h1", "acceptHostKey": accept, "expectedFingerprint": fp})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, opts, _ := m.snapshot(); opts.ExpectedFingerprint != fp || opts.AcceptHostKey != accept {
+				t.Fatalf("options = %+v", opts)
+			}
+		}
+	}
+}
+
+func TestArgIntOptExactJSONNumber(t *testing.T) {
+	for _, tc := range []struct {
+		input any
+		want  int64
+		valid bool
+	}{
+		{json.Number("9007199254740993"), 9007199254740993, true},
+		{json.Number("9223372036854775807"), 9223372036854775807, true},
+		{json.Number("-9223372036854775808"), -9223372036854775808, true},
+		{json.Number("9223372036854775808"), 0, false},
+		{json.Number("-9223372036854775809"), 0, false},
+		{json.Number("1.2"), 0, false},
+		{json.Number("1e309"), 0, false},
+		{float64(0x1p63), 0, false},
+		{"12", 0, false},
+		{nil, 0, false},
+	} {
+		got, err := argIntOpt(map[string]any{"offset": tc.input}, "offset")
+		if got != tc.want || (err == nil) != tc.valid {
+			t.Errorf("offset %#v: got %d, %v", tc.input, got, err)
 		}
 	}
 }

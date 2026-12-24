@@ -29,6 +29,12 @@ func WriteJSON(path string, v any) error {
 // place; on POSIX rename(2) replaces atomically. Any failure before the
 // rename removes the temp file and leaves the last valid version intact.
 func Write(path string, data []byte) error {
+	return WriteChecked(path, data, nil)
+}
+
+// WriteChecked is like Write, but validates the target immediately before
+// each rename attempt. A check failure aborts and removes the temporary file.
+func WriteChecked(path string, data []byte, check func() error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -56,7 +62,7 @@ func Write(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := Replace(tmpName, path); err != nil {
+	if err := replaceChecked(tmpName, path, check); err != nil {
 		return err
 	}
 	done = true
@@ -68,7 +74,7 @@ func Write(path string, data []byte) error {
 // closed tmpName first (downloads write to a same-dir temp, sync + close,
 // then Replace so a crash or failure never truncates the previous target).
 func Replace(tmpName, target string) error {
-	return replace(tmpName, target)
+	return replaceChecked(tmpName, target, nil)
 }
 
 // replace moves tmpName over path, retrying briefly on failure. Windows can
@@ -77,9 +83,14 @@ func Replace(tmpName, target string) error {
 // written temp file or the target; a bounded retry absorbs that so a healthy
 // machine never surfaces a spurious CONFIG_WRITE_FAILED. A persistent error
 // (e.g. a read-only directory) is returned after the last attempt.
-func replace(tmpName, path string) error {
+func replaceChecked(tmpName, path string, check func() error) error {
 	var err error
 	for attempt := 0; attempt < 6; attempt++ {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
 		if err = rename(tmpName, path); err == nil {
 			return nil
 		}

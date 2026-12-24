@@ -11,13 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-
-	"github.com/pelletier/go-toml/v2"
-
-	"nodeshell/internal/atomicfile"
 )
 
 // Target identifies one MCP client config (src/shared/types.ts
@@ -64,7 +62,7 @@ type Result struct {
 var (
 	ErrResolveExecutable = errors.New("nodeshell: cannot resolve the NodeShell executable")
 	ErrResolveHome       = errors.New("nodeshell: cannot resolve the user home directory")
-	ErrInvalidConfig     = errors.New("nodeshell: MCP config is not valid JSON")
+	ErrInvalidConfig     = errors.New("nodeshell: MCP config is invalid")
 )
 
 // targetMeta pairs a target with its display label.
@@ -98,15 +96,17 @@ func configPathFor(home string, t Target) string {
 	return ""
 }
 
-// normalizePathForCompare mirrors normalizePathForCompare in
-// mcp-registration.ts: resolve, clean, forward-slash and lowercase, so
-// config-written paths compare equal regardless of separator style or case.
+// Normalize separators everywhere, but only fold case on Windows.
 func normalizePathForCompare(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		abs = filepath.Clean(p)
 	}
-	return strings.ToLower(filepath.ToSlash(filepath.Clean(abs)))
+	abs = filepath.ToSlash(filepath.Clean(abs))
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	return abs
 }
 
 func pathsEqual(a, b string) bool {
@@ -122,7 +122,7 @@ func containsArg(args []string, want string) bool {
 	return false
 }
 
-// stringArgs converts a JSON-decoded []any of strings into []string.
+// stringArgs converts a decoded []any of strings into []string.
 func stringArgs(v any) ([]string, bool) {
 	arr, ok := v.([]any)
 	if !ok {
@@ -173,106 +173,6 @@ func detectOpenCode(entry map[string]any, spec LaunchSpec) (registered, stale bo
 	return false, true
 }
 
-// detectCodex inspects the [mcp_servers.nodeshell] TOML block. A block that
-// parses with the native command and --mcp arg is registered; a block that
-// exists but does not match (old relay, wrong executable, unparseable) is
-// stale; no block is missing.
-func detectCodex(text string, spec LaunchSpec) (registered, stale bool) {
-	start, end, ok := codexBlock(text)
-	if !ok {
-		return false, false
-	}
-	command, args, ok := parseCodexBlock(text[start:end])
-	if !ok {
-		return false, true
-	}
-	if pathsEqual(command, spec.Command) && containsArg(args, "--mcp") {
-		return true, false
-	}
-	return false, true
-}
-
-// codexBlock locates the [mcp_servers.nodeshell] header and returns the byte
-// span of the whole block: from the header line through the next table-header
-// line (a line whose trimmed form starts with '[') or EOF. Bounding the block
-// at header lines — not at the next '[' character, which the TS regex stops
-// at — keeps "args = ["--mcp"]" inside the block so a replace consumes the
-// old block completely instead of leaving a trailing fragment.
-func codexBlock(text string) (start, end int, ok bool) {
-	start = findCodexHeader(text)
-	if start < 0 {
-		return 0, 0, false
-	}
-	offset := start
-	for {
-		lineEnd := len(text)
-		if i := strings.IndexByte(text[offset:], '\n'); i >= 0 {
-			lineEnd = offset + i
-		}
-		next := lineEnd + 1
-		if next > len(text) {
-			return start, len(text), true
-		}
-		nextEnd := len(text)
-		if i := strings.IndexByte(text[next:], '\n'); i >= 0 {
-			nextEnd = next + i
-		}
-		if strings.HasPrefix(strings.TrimLeft(text[next:nextEnd], " \t"), "[") {
-			return start, next, true
-		}
-		offset = next
-	}
-}
-
-// findCodexHeader returns the offset of the [mcp_servers.nodeshell] header
-// line, or -1. The header must be its own line with only whitespace or a
-// comment after it, so neither [mcp_servers.nodeshell-extra] nor a comment
-// like "# [mcp_servers.nodeshell]" is mistaken for the block.
-func findCodexHeader(text string) int {
-	offset := 0
-	for offset <= len(text) {
-		lineEnd := len(text)
-		if i := strings.IndexByte(text[offset:], '\n'); i >= 0 {
-			lineEnd = offset + i
-		}
-		line := text[offset:lineEnd]
-		trimmed := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmed, "[mcp_servers.nodeshell]") {
-			rest := strings.TrimLeft(trimmed[len("[mcp_servers.nodeshell]"):], " \t\r")
-			if rest == "" || strings.HasPrefix(rest, "#") {
-				return offset
-			}
-		}
-		if lineEnd == len(text) {
-			break
-		}
-		offset = lineEnd + 1
-	}
-	return -1
-}
-
-// parseCodexBlock extracts command and args from a [mcp_servers.nodeshell]
-// block using standard TOML decoding. Other keys and comments are ignored;
-// missing/malformed command or args yields ok=false.
-func parseCodexBlock(block string) (command string, args []string, ok bool) {
-	var doc struct {
-		MCPServers struct {
-			NodeShell struct {
-				Command string   `toml:"command"`
-				Args    []string `toml:"args"`
-			} `toml:"nodeshell"`
-		} `toml:"mcp_servers"`
-	}
-	if err := toml.Unmarshal([]byte(block), &doc); err != nil {
-		return "", nil, false
-	}
-	ns := doc.MCPServers.NodeShell
-	if ns.Command == "" {
-		return "", nil, false
-	}
-	return ns.Command, ns.Args, true
-}
-
 // tomlQuote renders s as a TOML basic string, escaping backslashes, quotes
 // and control characters so Windows drive paths round-trip.
 func tomlQuote(s string) string {
@@ -310,17 +210,18 @@ func tomlQuote(s string) string {
 // mutate the root, then re-marshals with 2-space indentation. Invalid JSON,
 // null and non-object input yield ErrInvalidConfig so the caller never
 // overwrites a corrupt config.
-func mergeJSON(existing string, apply func(root map[string]any)) (string, error) {
+func mergeJSON(existing string, apply func(root map[string]any) error) (string, error) {
 	root := map[string]any{}
 	if strings.TrimSpace(existing) != "" {
-		if err := json.Unmarshal([]byte(existing), &root); err != nil {
-			return "", fmt.Errorf("%w: %v", ErrInvalidConfig, err)
-		}
-		if root == nil {
-			return "", ErrInvalidConfig
+		var err error
+		root, err = parseJSONObject(existing)
+		if err != nil {
+			return "", err
 		}
 	}
-	apply(root)
+	if err := apply(root); err != nil {
+		return "", err
+	}
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return "", err
@@ -328,46 +229,69 @@ func mergeJSON(existing string, apply func(root map[string]any)) (string, error)
 	return string(out) + "\n", nil
 }
 
+func jsonServer(root map[string]any, group string, create bool) (map[string]any, error) {
+	for _, key := range []string{group, "nodeshell"} {
+		value, exists := root[key]
+		if !exists {
+			if !create {
+				return nil, nil
+			}
+			value = map[string]any{}
+			root[key] = value
+		}
+		next, ok := value.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s must be an object", ErrInvalidConfig, key)
+		}
+		root = next
+	}
+	return root, nil
+}
+
 // mergeMcpServersJSON merges the native spec into the cursor/claude
 // mcpServers object, preserving every other server and root field.
 func mergeMcpServersJSON(existing string, spec LaunchSpec) (string, error) {
-	return mergeJSON(existing, func(root map[string]any) {
-		servers, _ := root["mcpServers"].(map[string]any)
-		if servers == nil {
-			servers = map[string]any{}
+	return mergeJSON(existing, func(root map[string]any) error {
+		entry, err := jsonServer(root, "mcpServers", true)
+		if err != nil {
+			return err
 		}
-		servers["nodeshell"] = map[string]any{"command": spec.Command, "args": spec.Args}
-		root["mcpServers"] = servers
+		entry["command"], entry["args"] = spec.Command, spec.Args
+		return nil
 	})
 }
 
 // mergeOpenCodeJSON merges the native spec into the opencode mcp object,
 // preserving root fields ($schema included unless absent) and other servers.
 func mergeOpenCodeJSON(existing string, spec LaunchSpec) (string, error) {
-	return mergeJSON(existing, func(root map[string]any) {
-		mcp, _ := root["mcp"].(map[string]any)
-		if mcp == nil {
-			mcp = map[string]any{}
+	return mergeJSON(existing, func(root map[string]any) error {
+		entry, err := jsonServer(root, "mcp", true)
+		if err != nil {
+			return err
 		}
-		command := append([]string{spec.Command}, spec.Args...)
-		mcp["nodeshell"] = map[string]any{"type": "local", "command": command, "enabled": true}
-		root["mcp"] = mcp
+		entry["type"], entry["enabled"] = "local", true
+		entry["command"] = append([]string{spec.Command}, spec.Args...)
 		if _, has := root["$schema"]; !has {
 			root["$schema"] = "https://opencode.ai/config.json"
 		}
+		return nil
 	})
 }
 
 // renderCodexBlock renders the [mcp_servers.nodeshell] block with the file's
 // line ending.
 func renderCodexBlock(spec LaunchSpec, eol string) string {
-	args := make([]string, len(spec.Args))
-	for i, a := range spec.Args {
-		args[i] = tomlQuote(a)
-	}
 	return "[mcp_servers.nodeshell]" + eol +
 		"command = " + tomlQuote(spec.Command) + eol +
-		"args = [" + strings.Join(args, ", ") + "]" + eol
+		"args = " + tomlArgs(spec.Args) + eol
+}
+
+func tomlArgs(values []string) string {
+	args := make([]string, len(values))
+	for i, a := range values {
+		args[i] = tomlQuote(a)
+	}
+	return "[" + strings.Join(args, ", ") + "]"
 }
 
 // detectEOL picks the file's dominant line ending so appended/replaced blocks
@@ -377,22 +301,6 @@ func detectEOL(text string) string {
 		return "\r\n"
 	}
 	return "\n"
-}
-
-// mergeCodexTOML replaces or appends the [mcp_servers.nodeshell] block,
-// preserving comments, other blocks and the file's line endings. The result
-// always ends with exactly one line ending.
-func mergeCodexTOML(text string, spec LaunchSpec) string {
-	eol := detectEOL(text)
-	block := renderCodexBlock(spec, eol)
-	if start, end, ok := codexBlock(text); ok {
-		return strings.TrimRight(text[:start]+block+text[end:], " \t\r\n") + eol
-	}
-	trimmed := strings.TrimRight(text, " \t\r\n")
-	if trimmed == "" {
-		return block
-	}
-	return trimmed + eol + eol + block
 }
 
 // ManualSnippets holds paste-ready configs for other MCP clients. Each string
@@ -495,8 +403,9 @@ func manualConfig(spec LaunchSpec) ManualConfig {
 // stateless; the executable and home seams default to os.Executable /
 // os.UserHomeDir and are injectable for tests.
 type Service struct {
-	execPath func() (string, error)
-	homeDir  func() (string, error)
+	execPath     func() (string, error)
+	homeDir      func() (string, error)
+	beforeCommit func() // test seam for a writer that does not use our lock
 }
 
 // New returns a Service resolving the executable and home from the OS.
@@ -557,38 +466,39 @@ func (s *Service) Status() []TargetStatus {
 func (s *Service) detect(t Target, path string, spec LaunchSpec) (registered, stale bool, detail string) {
 	text, err := readTextIfExists(path)
 	if err != nil {
-		return false, false, "nodeshell: cannot read the MCP config file"
+		return false, false, err.Error()
 	}
 	if text == "" {
 		return false, false, ""
 	}
 	switch t {
 	case TargetCodex:
-		registered, stale = detectCodex(text, spec)
-		return registered, stale, ""
-	case TargetOpenCode:
-		root, err := parseJSONObject(text)
+		registered, stale, err = detectCodex(text, spec)
 		if err != nil {
-			return false, false, ErrInvalidConfig.Error()
+			return false, false, err.Error()
 		}
-		mcp, _ := root["mcp"].(map[string]any)
-		entry, _ := mcp["nodeshell"].(map[string]any)
-		if entry == nil {
-			return false, false, ""
-		}
-		registered, stale = detectOpenCode(entry, spec)
 		return registered, stale, ""
 	default:
 		root, err := parseJSONObject(text)
 		if err != nil {
-			return false, false, ErrInvalidConfig.Error()
+			return false, false, err.Error()
 		}
-		servers, _ := root["mcpServers"].(map[string]any)
-		entry, _ := servers["nodeshell"].(map[string]any)
+		group := "mcpServers"
+		if t == TargetOpenCode {
+			group = "mcp"
+		}
+		entry, err := jsonServer(root, group, false)
+		if err != nil {
+			return false, false, err.Error()
+		}
 		if entry == nil {
 			return false, false, ""
 		}
-		registered, stale = detectMcpServers(entry, spec)
+		if t == TargetOpenCode {
+			registered, stale = detectOpenCode(entry, spec)
+		} else {
+			registered, stale = detectMcpServers(entry, spec)
+		}
 		return registered, stale, ""
 	}
 }
@@ -621,33 +531,6 @@ func (s *Service) Register(target string) ([]Result, error) {
 	return []Result{s.registerOne(t, home, spec)}, nil
 }
 
-// registerOne merges and atomically writes one target's config. Messages are
-// generic: the only path shown is the success message (TS parity, never
-// surfaced by the UI), and failure messages never contain home/config paths.
-func (s *Service) registerOne(t Target, home string, spec LaunchSpec) Result {
-	path := configPathFor(home, t)
-	existing, err := readTextIfExists(path)
-	if err != nil {
-		return Result{ID: t, OK: false, Message: "nodeshell: cannot read the MCP config file"}
-	}
-	var next string
-	switch t {
-	case TargetCodex:
-		next = mergeCodexTOML(existing, spec)
-	case TargetOpenCode:
-		next, err = mergeOpenCodeJSON(existing, spec)
-	default:
-		next, err = mergeMcpServersJSON(existing, spec)
-	}
-	if err != nil {
-		return Result{ID: t, OK: false, Message: ErrInvalidConfig.Error()}
-	}
-	if err := atomicWrite(path, []byte(next)); err != nil {
-		return Result{ID: t, OK: false, Message: "nodeshell: cannot write the MCP config file"}
-	}
-	return Result{ID: t, OK: true, Message: "Registered in " + path}
-}
-
 // ClipboardSnippet returns a JSON mcpServers block for manual configuration,
 // built from the native spec (exe + --mcp). Equivalent to ManualConfig's
 // standard snippet.
@@ -670,31 +553,29 @@ func (s *Service) ManualConfig() (ManualConfig, error) {
 	return manualConfig(spec), nil
 }
 
-// readTextIfExists reads a file, mapping a missing file to an empty string.
+// readTextIfExists treats an absent config as empty, but not a broken symlink.
 func readTextIfExists(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
-		}
-		return "", err
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	return string(data), nil
+	if err != nil {
+		return "", errReadConfig
+	}
+	snapshot, err := snapshotConfig(path)
+	return string(snapshot.data), err
 }
 
 // parseJSONObject parses a JSON object, rejecting invalid JSON and null.
 func parseJSONObject(text string) (map[string]any, error) {
 	var root map[string]any
-	if err := json.Unmarshal([]byte(text), &root); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if err := decoder.Decode(&root); err != nil || root == nil {
+		return nil, ErrInvalidConfig
 	}
-	if root == nil {
+	if err := decoder.Decode(new(any)); err != io.EOF {
 		return nil, ErrInvalidConfig
 	}
 	return root, nil
-}
-
-// atomicWrite is a seam so tests can simulate a failed write.
-var atomicWrite = func(path string, data []byte) error {
-	return atomicfile.Write(path, data)
 }

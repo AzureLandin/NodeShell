@@ -668,3 +668,151 @@ func TestTransferManagerPrunesCompletedHistory(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestTransferManagerRetryDeduplicatesActiveRetry(t *testing.T) {
+	home := t.TempDir()
+	fileA := filepath.Join(home, "fileA.txt")
+	_ = os.WriteFile(fileA, []byte("content"), 0600)
+
+	release := make(chan struct{})
+	sink := &recordingSink{}
+	tm := NewTransferManager(TransferManagerDeps{
+		Home: home,
+		Sink: sink,
+		Runner: func(ctx context.Context, task *Task, onProgress func(transferred, total int64, finalizing bool)) error {
+			if task.retryOf == "" {
+				return errors.New("boom")
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	defer tm.Dispose()
+
+	ids, err := tm.EnqueueUpload("s1", "Session 1", "/remote", []string{fileA})
+	if err != nil {
+		t.Fatalf("EnqueueUpload failed: %v", err)
+	}
+	sourceID := ids[0]
+	waitForTaskState(t, tm, sourceID, StateFailed)
+
+	const workers = 8
+	results := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i], errs[i] = tm.Retry(sourceID)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent Retry %d failed: %v", i, errs[i])
+		}
+		if results[i] != results[0] {
+			t.Fatalf("concurrent Retry %d returned %q, want %q", i, results[i], results[0])
+		}
+	}
+	retryID := results[0]
+	if retryID == sourceID {
+		t.Fatal("expected retry to allocate a new task ID")
+	}
+
+	tm.mu.RLock()
+	totalTasks := len(tm.tasks)
+	retriesForSource := 0
+	for _, task := range tm.tasks {
+		if task.retryOf == sourceID {
+			retriesForSource++
+		}
+	}
+	tm.mu.RUnlock()
+	if totalTasks != 2 || retriesForSource != 1 {
+		t.Fatalf("expected one active retry, got tasks=%d retries=%d", totalTasks, retriesForSource)
+	}
+
+	// Calling Retry again while the retry is active still returns that task.
+	again, err := tm.Retry(sourceID)
+	if err != nil {
+		t.Fatalf("Retry while active failed: %v", err)
+	}
+	if again != retryID {
+		t.Fatalf("Retry while active returned %q, want %q", again, retryID)
+	}
+
+	close(release)
+	waitForTaskState(t, tm, retryID, StateSucceeded)
+
+	// Once the retry is terminal, the source can be retried again.
+	nextID, err := tm.Retry(sourceID)
+	if err != nil {
+		t.Fatalf("Retry after terminal failed: %v", err)
+	}
+	if nextID == retryID || nextID == sourceID {
+		t.Fatalf("expected a fresh retry ID after terminal, got %q", nextID)
+	}
+	waitForTaskState(t, tm, nextID, StateSucceeded)
+}
+
+func TestTransferManagerRetryDeduplicatesNonTerminalStates(t *testing.T) {
+	for _, state := range []TransferState{StateQueued, StateRunning, StateFinalizing} {
+		t.Run(string(state), func(t *testing.T) {
+			tm := NewTransferManager(TransferManagerDeps{Home: t.TempDir()})
+			source := &Task{id: "source", state: StateFailed, createdAt: 1}
+			active := &Task{
+				id:        "retry",
+				retryOf:   source.id,
+				state:     state,
+				createdAt: 2,
+			}
+			tm.tasks[source.id] = source
+			tm.tasks[active.id] = active
+
+			id, err := tm.Retry(source.id)
+			if err != nil {
+				t.Fatalf("Retry failed: %v", err)
+			}
+			if id != active.id {
+				t.Fatalf("Retry returned %q, want existing active retry %q", id, active.id)
+			}
+			tm.mu.RLock()
+			count := len(tm.tasks)
+			tm.mu.RUnlock()
+			if count != 2 {
+				t.Fatalf("expected no duplicate retry task, got %d tasks", count)
+			}
+		})
+	}
+}
+
+func waitForTaskState(t *testing.T, tm *TransferManager, taskID string, want TransferState) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tm.mu.RLock()
+		task, ok := tm.tasks[taskID]
+		var state TransferState
+		if ok {
+			state = task.state
+		}
+		tm.mu.RUnlock()
+		if ok && state == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task %s state = %q (exists=%v), want %q", taskID, state, ok, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

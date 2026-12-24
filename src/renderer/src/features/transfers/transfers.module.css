@@ -63,7 +63,6 @@ button.session-transfer-toggle:global(.is-active) .session-transfer-badge {
 }
 
 .transfer-center-popover {
-  position: fixed;
   width: min(420px, calc(100vw - 24px));
   max-height: 480px;
   display: flex;
@@ -72,7 +71,6 @@ button.session-transfer-toggle:global(.is-active) .session-transfer-badge {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-modal, 14px);
   box-shadow: var(--shadow-modal);
-  z-index: 10000;
   overflow: hidden;
 }
 
@@ -227,13 +225,13 @@ button.session-transfer-toggle:global(.is-active) .session-transfer-badge {
 }
 
 .transfer-dir-upload {
-  color: var(--accent-info, #3b82f6);
-  background: rgba(59, 130, 246, 0.14);
+  color: var(--accent-info);
+  background: var(--status-info-bg);
 }
 
 .transfer-dir-download {
-  color: var(--status-success, #22c55e);
-  background: rgba(34, 197, 94, 0.14);
+  color: var(--status-success);
+  background: var(--status-success-bg);
 }
 
 .transfer-file-name {
@@ -281,23 +279,23 @@ button.session-transfer-toggle:global(.is-active) .session-transfer-badge {
 }
 
 .transfer-badge-running {
-  color: var(--accent-info, #3b82f6);
-  background: rgba(59, 130, 246, 0.15);
+  color: var(--accent-info);
+  background: var(--status-info-bg);
 }
 
 .transfer-badge-finalizing {
-  color: #f59e0b;
-  background: rgba(245, 158, 11, 0.15);
+  color: var(--status-connecting);
+  background: var(--status-warning-bg);
 }
 
 .transfer-badge-succeeded {
-  color: var(--status-success, #22c55e);
-  background: rgba(34, 197, 94, 0.15);
+  color: var(--status-success);
+  background: var(--status-success-bg);
 }
 
 .transfer-badge-failed {
-  color: var(--status-error, #ef4444);
-  background: rgba(239, 68, 68, 0.15);
+  color: var(--status-error);
+  background: var(--status-error-bg);
 }
 
 .transfer-badge-cancelled {
@@ -334,19 +332,19 @@ button.session-transfer-toggle:global(.is-active) .session-transfer-badge {
 }
 
 .transfer-fill-running {
-  background: var(--accent-info, #3b82f6);
+  background: var(--accent-info);
 }
 
 .transfer-fill-finalizing {
-  background: #f59e0b;
+  background: var(--status-connecting);
 }
 
 .transfer-fill-succeeded {
-  background: var(--status-success, #22c55e);
+  background: var(--status-success);
 }
 
 .transfer-fill-failed {
-  background: var(--status-error, #ef4444);
+  background: var(--status-error);
 }
 
 .transfer-fill-cancelled {
@@ -409,37 +407,37 @@ button.session-transfer-toggle:global(.is-active) .session-transfer-badge {
   color: var(--text-primary);
 }
 
-.transfer-action-btn:global(.btn-cancel) {
+.transfer-action-btn.btn-cancel {
   color: var(--text-error);
 }
 
-.transfer-action-btn:global(.btn-cancel):hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.12);
+.transfer-action-btn.btn-cancel:hover:not(:disabled) {
+  background: var(--status-error-bg);
   color: var(--text-error);
 }
 
-.transfer-action-btn:global(.btn-retry) {
-  color: var(--accent-info, #3b82f6);
+.transfer-action-btn.btn-retry {
+  color: var(--accent-info);
 }
 
-.transfer-action-btn:global(.btn-retry):hover:not(:disabled) {
-  background: rgba(59, 130, 246, 0.12);
-  color: var(--accent-info, #3b82f6);
+.transfer-action-btn.btn-retry:hover:not(:disabled) {
+  background: var(--status-info-bg);
+  color: var(--accent-info);
 }
 
-.transfer-action-btn:global(.btn-clear) {
+.transfer-action-btn.btn-clear {
   color: var(--text-muted);
   padding: 2px 4px;
 }
 
-.transfer-action-btn:global(.btn-clear):hover:not(:disabled) {
+.transfer-action-btn.btn-clear:hover:not(:disabled) {
   color: var(--text-primary);
 }
 
 .transfer-error-box {
   font-size: 10.5px;
-  color: var(--status-error, #ef4444);
-  background: rgba(239, 68, 68, 0.08);
+  color: var(--status-error);
+  background: var(--status-error-bg-subtle);
   border-radius: 4px;
   padding: 3px 6px;
   word-break: break-all;

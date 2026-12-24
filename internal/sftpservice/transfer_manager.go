@@ -344,6 +344,15 @@ func (m *TransferManager) Retry(taskID string) (string, error) {
 		m.mu.Unlock()
 		return "", errf(apperror.Unknown, "Only failed or cancelled tasks can be retried")
 	}
+	// Deduplicate active retries for the same source task while holding the
+	// lock so concurrent Retry calls share one queued/running/finalizing task.
+	for id, task := range m.tasks {
+		if task.retryOf == oldTask.id &&
+			(task.state == StateQueued || task.state == StateRunning || task.state == StateFinalizing) {
+			m.mu.Unlock()
+			return id, nil
+		}
+	}
 
 	now := time.Now().UnixMilli()
 	newID := m.uuid()

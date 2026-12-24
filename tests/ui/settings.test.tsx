@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'react'
 import { SettingsModal } from '../../src/renderer/src/features/settings/SettingsModal'
+import { deferred } from '../support/deferred'
 import { installFakeApi, renderWithI18n } from '../support/helpers'
 import type { AppSettings, LanguageCode, ThemePreference } from '../../src/shared/types'
 
@@ -15,22 +16,17 @@ import type { AppSettings, LanguageCode, ThemePreference } from '../../src/share
 
 function makeProps(): ComponentProps<typeof SettingsModal> {
   return {
-    language: 'zh' as LanguageCode,
-    themePreference: 'system' as ThemePreference,
-    terminalFontFamily: 'Hack',
-    terminalFontSize: 14,
-    mcpIdleTimeoutMinutes: 10,
-    mcpMaxSessions: 8,
-    mcpPermissionMode: 'external' as const,
-    permissionPolicy: 'ask' as const,
-    onLanguageChange: vi.fn(),
-    onThemePreferenceChange: vi.fn(),
-    onTerminalFontFamilyChange: vi.fn(),
-    onTerminalFontSizeChange: vi.fn(),
-    onMcpIdleTimeoutMinutesChange: vi.fn(),
-    onMcpMaxSessionsChange: vi.fn(),
-    onMcpPermissionModeChange: vi.fn(),
-    onPermissionPolicyChange: vi.fn(),
+    values: {
+      language: 'zh' as LanguageCode,
+      themePreference: 'system' as ThemePreference,
+      terminalFontFamily: 'Hack',
+      terminalFontSize: 14,
+      mcpIdleTimeoutMinutes: 10,
+      mcpMaxSessions: 8,
+      mcpPermissionMode: 'external' as const,
+      permissionPolicy: 'ask' as const
+    },
+    onChange: vi.fn(),
     onClose: vi.fn()
   }
 }
@@ -132,7 +128,7 @@ describe('SettingsModal language/theme/font', () => {
     const option = await screen.findByRole('option', { name: 'Consolas' })
     await user.click(option)
 
-    expect(props.onTerminalFontFamilyChange).toHaveBeenCalledWith('Consolas')
+    expect(props.onChange).toHaveBeenCalledWith('terminalFontFamily', 'Consolas')
     expect(fake.mocks.fonts.list).toHaveBeenCalledTimes(1)
   })
 
@@ -146,7 +142,7 @@ describe('SettingsModal language/theme/font', () => {
     await user.click(screen.getByLabelText('Language'))
     await user.click(await screen.findByRole('option', { name: 'English' }))
 
-    expect(props.onLanguageChange).toHaveBeenCalledWith('en')
+    expect(props.onChange).toHaveBeenCalledWith('language', 'en')
   })
 
   it('fires onThemePreferenceChange when the theme select changes', async () => {
@@ -159,7 +155,7 @@ describe('SettingsModal language/theme/font', () => {
     await user.click(screen.getByLabelText('Theme'))
     await user.click(await screen.findByRole('option', { name: 'Dark' }))
 
-    expect(props.onThemePreferenceChange).toHaveBeenCalledWith('dark')
+    expect(props.onChange).toHaveBeenCalledWith('themePreference', 'dark')
   })
 
   it('labels GUI permission policy as applying only to the built-in assistant', async () => {
@@ -185,7 +181,7 @@ describe('SettingsModal MCP permission mode', () => {
 
     await user.click(screen.getByLabelText('MCP tool confirmation'))
     await user.click(await screen.findByRole('option', { name: 'NodeShell system prompt' }))
-    expect(props.onMcpPermissionModeChange).toHaveBeenCalledWith('local')
+    expect(props.onChange).toHaveBeenCalledWith('mcpPermissionMode', 'local')
   })
 })
 
@@ -586,7 +582,7 @@ describe('SettingsModal permissions', () => {
     await user.click(screen.getByLabelText('Sensitive operations'))
     await user.click(await screen.findByRole('option', { name: 'Deny' }))
 
-    expect(props.onPermissionPolicyChange).toHaveBeenCalledWith('deny')
+    expect(props.onChange).toHaveBeenCalledWith('permissionPolicy', 'deny')
   })
 })
 
@@ -688,5 +684,72 @@ describe('SettingsModal agent runtime', () => {
     await waitFor(() =>
       expect(fake.mocks.settings.set).toHaveBeenCalledWith({ agentContextWindow: 4096 })
     )
+  })
+
+  it('rolls a select back to the last confirmed value when the settings write fails', async () => {
+    const fake = installFakeApi()
+    fake.mocks.settings.get.mockResolvedValue(
+      persistedSettings({ agentThinkingStrength: 'medium' })
+    )
+    fake.mocks.settings.set.mockRejectedValue(new Error('settings write failed'))
+    renderWithI18n(<SettingsModal {...makeProps()} />)
+    const user = userEvent.setup()
+    await openCategory(user, 'Agent')
+
+    const strength = await screen.findByLabelText('Thinking strength')
+    await waitFor(() => expect(strength).toBeEnabled())
+    expect(strength).toHaveTextContent('Medium')
+    await user.click(strength)
+    await user.click(await screen.findByRole('option', { name: 'High' }))
+
+    await waitFor(() =>
+      expect(fake.mocks.settings.set).toHaveBeenCalledWith({ agentThinkingStrength: 'high' })
+    )
+    await waitFor(() => expect(strength).toHaveTextContent('Medium'))
+    expect(await screen.findByText('settings write failed')).toBeInTheDocument()
+  })
+
+  it('rolls the context window back to the last confirmed value on failure', async () => {
+    const fake = installFakeApi()
+    fake.mocks.settings.get.mockResolvedValue(persistedSettings({ agentContextWindow: 32768 }))
+    fake.mocks.settings.set.mockRejectedValue(new Error('settings write failed'))
+    renderWithI18n(<SettingsModal {...makeProps()} />)
+    const user = userEvent.setup()
+    await openCategory(user, 'Agent')
+
+    const contextWindow = await screen.findByLabelText('Context window (estimated tokens)')
+    await waitFor(() => expect(contextWindow).toBeEnabled())
+    expect(contextWindow).toHaveValue('32768')
+    await user.clear(contextWindow)
+    await user.type(contextWindow, '65536')
+    await user.tab()
+
+    await waitFor(() =>
+      expect(fake.mocks.settings.set).toHaveBeenCalledWith({ agentContextWindow: 65536 })
+    )
+    await waitFor(() => expect(contextWindow).toHaveValue('32768'))
+  })
+
+  it('commits the context window only once for Enter immediately followed by blur', async () => {
+    const fake = installFakeApi()
+    fake.mocks.settings.get.mockResolvedValue(persistedSettings())
+    const write = deferred<AppSettings>()
+    fake.mocks.settings.set.mockReturnValue(write.promise)
+    renderWithI18n(<SettingsModal {...makeProps()} />)
+    const user = userEvent.setup()
+    await openCategory(user, 'Agent')
+
+    const contextWindow = await screen.findByLabelText('Context window (estimated tokens)')
+    await waitFor(() => expect(contextWindow).toBeEnabled())
+    await user.clear(contextWindow)
+    await user.type(contextWindow, '65536')
+
+    fireEvent.keyDown(contextWindow, { key: 'Enter' })
+    fireEvent.blur(contextWindow)
+    await waitFor(() =>
+      expect(fake.mocks.settings.set).toHaveBeenCalledWith({ agentContextWindow: 65536 })
+    )
+    await act(async () => write.resolve(persistedSettings({ agentContextWindow: 65536 })))
+    expect(fake.mocks.settings.set).toHaveBeenCalledTimes(1)
   })
 })

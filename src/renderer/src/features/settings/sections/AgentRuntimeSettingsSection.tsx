@@ -1,6 +1,6 @@
 import styles from '../settings.module.css'
 import { bindStyles } from '../../../ui/class-names'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   AgentContextCompression,
@@ -48,59 +48,100 @@ function normalizeContextCompression(value: string | undefined): AgentContextCom
 export function AgentRuntimeSettingsSection(): React.JSX.Element {
   const { t } = useTranslation()
   const [contextWindow, setContextWindow] = useState<number | null>(0)
-  const [savedContextWindow, setSavedContextWindow] = useState(0)
   const [thinkingStrength, setThinkingStrength] = useState<AgentThinkingStrength>('auto')
   const [compression, setCompression] = useState<AgentContextCompression>('off')
   const [ready, setReady] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
+  // Last values the backend actually accepted. A rejected write rolls the
+  // control back to these instead of leaving an unsaved value on screen.
+  const confirmedRef = useRef<{
+    contextWindow: number
+    thinkingStrength: AgentThinkingStrength
+    compression: AgentContextCompression
+  }>({ contextWindow: 0, thinkingStrength: 'auto', compression: 'off' })
+  // Enter followed immediately by blur can commit twice before React paints
+  // the busy state; remember the in-flight value to skip the duplicate.
+  const contextCommitRef = useRef<number | null>(null)
+  // Monotonic sequence so a late reply from an older write cannot update the
+  // shared message / busy state out of order.
+  const writeSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   useEffect(() => {
     void (async () => {
       try {
         const settings = await window.api.settings.get()
+        if (!mountedRef.current) return
         const tokens = settings?.agentContextWindow ?? 0
-        setSavedContextWindow(tokens)
+        confirmedRef.current.contextWindow = tokens
         setContextWindow(tokens)
-        setThinkingStrength(normalizeThinkingStrength(settings?.agentThinkingStrength))
-        setCompression(normalizeContextCompression(settings?.agentContextCompression))
+        const strength = normalizeThinkingStrength(settings?.agentThinkingStrength)
+        confirmedRef.current.thinkingStrength = strength
+        setThinkingStrength(strength)
+        const mode = normalizeContextCompression(settings?.agentContextCompression)
+        confirmedRef.current.compression = mode
+        setCompression(mode)
       } catch (err) {
+        if (!mountedRef.current) return
         setMessage(err instanceof Error ? err.message : String(err))
       } finally {
-        setReady(true)
+        if (mountedRef.current) setReady(true)
       }
     })()
   }, [])
 
   /** Persist one field; returns false when the backend rejected the write. */
   const persist = async (patch: Partial<AppSettings>): Promise<boolean> => {
+    const seq = ++writeSeqRef.current
     setBusy(true)
     setMessage(null)
     try {
       await window.api.settings.set(patch)
-      setMessage(t('settings.agentRuntimeSaved'))
+      if (mountedRef.current && seq === writeSeqRef.current)
+        setMessage(t('settings.agentRuntimeSaved'))
       return true
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err))
+      if (mountedRef.current && seq === writeSeqRef.current)
+        setMessage(err instanceof Error ? err.message : String(err))
       return false
     } finally {
-      setBusy(false)
+      if (mountedRef.current && seq === writeSeqRef.current) setBusy(false)
     }
   }
 
   const commitContextWindow = async (): Promise<void> => {
     if (contextWindow === null || !Number.isFinite(contextWindow)) {
-      setContextWindow(savedContextWindow)
+      setContextWindow(confirmedRef.current.contextWindow)
       return
     }
     const next = clampAgentContextWindow(contextWindow)
-    if (next === savedContextWindow) {
+    if (next === confirmedRef.current.contextWindow) {
       setContextWindow(next)
       return
     }
+    if (contextCommitRef.current === next) return
+    contextCommitRef.current = next
     const saved = await persist({ agentContextWindow: next })
-    setSavedContextWindow(saved ? next : savedContextWindow)
-    setContextWindow(saved ? next : savedContextWindow)
+    if (!mountedRef.current) return
+    if (saved) {
+      confirmedRef.current.contextWindow = next
+      setContextWindow(next)
+    } else {
+      // A newer edit may have replaced this value while the write was away —
+      // only roll back when the rejected value is still what's displayed.
+      setContextWindow((current) =>
+        current === next ? confirmedRef.current.contextWindow : current
+      )
+    }
   }
 
   return (
@@ -110,7 +151,10 @@ export function AgentRuntimeSettingsSection(): React.JSX.Element {
       <FormField label={t('settings.agentContextWindow')}>
         <FormNumberField
           value={contextWindow}
-          onValueChange={(next) => setContextWindow(next)}
+          onValueChange={(next) => {
+            contextCommitRef.current = null
+            setContextWindow(next)
+          }}
           min={0}
           max={AGENT_CONTEXT_WINDOW_MAX}
           allowOutOfRange
@@ -135,7 +179,17 @@ export function AgentRuntimeSettingsSection(): React.JSX.Element {
           onChange={(v) => {
             const next = normalizeThinkingStrength(v)
             setThinkingStrength(next)
-            void persist({ agentThinkingStrength: next })
+            void (async () => {
+              const saved = await persist({ agentThinkingStrength: next })
+              if (!mountedRef.current) return
+              if (saved) {
+                confirmedRef.current.thinkingStrength = next
+              } else {
+                setThinkingStrength((current) =>
+                  current === next ? confirmedRef.current.thinkingStrength : current
+                )
+              }
+            })()
           }}
           options={[
             { value: 'auto', label: t('settings.agentThinkingAuto') },
@@ -154,7 +208,17 @@ export function AgentRuntimeSettingsSection(): React.JSX.Element {
           onChange={(v) => {
             const next = normalizeContextCompression(v)
             setCompression(next)
-            void persist({ agentContextCompression: next })
+            void (async () => {
+              const saved = await persist({ agentContextCompression: next })
+              if (!mountedRef.current) return
+              if (saved) {
+                confirmedRef.current.compression = next
+              } else {
+                setCompression((current) =>
+                  current === next ? confirmedRef.current.compression : current
+                )
+              }
+            })()
           }}
           options={[
             { value: 'off', label: t('settings.agentCompressionOff') },

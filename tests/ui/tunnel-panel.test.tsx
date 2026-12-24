@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { SidebarPanel } from '../../src/renderer/src/app/SidebarPanel'
 import { TunnelPanel } from '../../src/renderer/src/features/tunnels/TunnelPanel'
@@ -103,6 +103,44 @@ describe('TunnelPanel', () => {
     await user.click(screen.getByRole('button', { name: 'Stop' }))
     await waitFor(() => expect(fake.mocks.tunnels.stop).toHaveBeenCalledWith('s1', 'tun-9'))
     await waitFor(() => expect(screen.queryByText('127.0.0.1:3000')).not.toBeInTheDocument())
+  })
+
+  it('handles an openExternal IPC rejection without an unhandled rejection', async () => {
+    const fake = installFakeApi()
+    fake.mocks.tunnels.discover.mockResolvedValue([{ bind: '127.0.0.1', port: 3000 }])
+    fake.mocks.tunnels.list.mockResolvedValue([
+      {
+        id: 'tun-9',
+        sessionId: 's1',
+        localHost: '127.0.0.1',
+        localPort: 3000,
+        remoteAddr: '127.0.0.1',
+        remotePort: 3000
+      }
+    ])
+    fake.mocks.app.openExternal.mockRejectedValueOnce(new Error('open failed'))
+    renderWithI18n(<TunnelPanel activeSessionId="s1" connected />)
+    const open = await screen.findByRole('button', { name: 'Open' })
+
+    const unhandled: unknown[] = []
+    const capture = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', capture)
+    try {
+      fireEvent.click(open)
+      await waitFor(() =>
+        expect(fake.mocks.app.openExternal).toHaveBeenCalledWith('http://127.0.0.1:3000')
+      )
+      // Drain microtasks so an uncaught rejection would be reported.
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    } finally {
+      process.off('unhandledRejection', capture)
+    }
+    expect(unhandled).toHaveLength(0)
   })
 })
 

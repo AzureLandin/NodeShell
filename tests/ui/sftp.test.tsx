@@ -4,6 +4,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { SftpPanel } from '../../src/renderer/src/features/sftp/SftpPanel'
 import { emitTransferEvent, installFakeApi, renderWithI18n } from '../support/helpers'
+import type { TransferTask } from '../../src/shared/types'
 
 /**
  * SFTP surface (T1.8.3 / S2.1): Wails native file drops upload exactly once
@@ -33,15 +34,31 @@ function listEntries(): SftpEntry[] {
   ]
 }
 
-async function renderExpandedPanel(): Promise<
-  ReturnType<typeof renderWithI18n> & { fake: ReturnType<typeof installFakeApi> }
-> {
+async function renderExpandedPanel(
+  cwd = '/home/user'
+): Promise<ReturnType<typeof renderWithI18n> & { fake: ReturnType<typeof installFakeApi> }> {
   const fake = installFakeApi()
-  fake.mocks.sftp.cwd.mockResolvedValue('/home/user')
+  fake.mocks.sftp.cwd.mockResolvedValue(cwd)
   fake.mocks.sftp.list.mockResolvedValue(listEntries())
   const utils = renderWithI18n(<SftpPanel sessionId="s1" connected expanded onToggle={vi.fn()} />)
   await screen.findByText('docs')
   return { fake, ...utils }
+}
+
+function uploadTask(taskId: string, overrides: Partial<TransferTask> = {}): TransferTask {
+  return {
+    taskId,
+    sessionId: 's1',
+    sessionTitle: 'Session 1',
+    direction: 'upload',
+    name: `${taskId}.txt`,
+    remotePath: '/home/user',
+    transferred: 100,
+    total: 100,
+    state: 'succeeded',
+    createdAt: 1000,
+    ...overrides
+  }
 }
 
 describe('SftpPanel listing', () => {
@@ -169,6 +186,19 @@ describe('SftpPanel listing', () => {
 
     expect(onToggle).toHaveBeenCalledTimes(1)
   })
+
+  it('links the collapse toggle to the region it controls', () => {
+    installFakeApi()
+    renderWithI18n(
+      <SftpPanel sessionId={null} connected={false} expanded={false} onToggle={vi.fn()} />
+    )
+
+    const toggle = screen.getByRole('button', { name: /Files \(SFTP\)/ })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    const bodyId = toggle.getAttribute('aria-controls')
+    expect(bodyId).toBeTruthy()
+    expect(document.getElementById(bodyId as string)).toBeInTheDocument()
+  })
 })
 
 describe('SftpPanel file drops (Wails native path)', () => {
@@ -290,69 +320,221 @@ describe('SftpPanel file drops (Wails native path)', () => {
     window.removeEventListener('drop', onWindowDrop)
   })
 
-  it('only refreshes directory when an upload task completes for the current directory', async () => {
+  it('only refreshes directory when an upload task affects the current directory', async () => {
     const { fake } = await renderExpandedPanel()
     const listCallsBefore = fake.mocks.sftp.list.mock.calls.length
 
     // Different session
-    emitTransferEvent(fake, {
-      taskId: 't-other-session',
-      sessionId: 's-other',
-      sessionTitle: 'Other',
-      direction: 'upload',
-      name: 'file.txt',
-      remotePath: '/home/user',
-      transferred: 100,
-      total: 100,
-      state: 'succeeded',
-      createdAt: 1000
-    })
+    emitTransferEvent(fake, uploadTask('t-other-session', { sessionId: 's-other' }))
     expect(fake.mocks.sftp.list.mock.calls.length).toBe(listCallsBefore)
 
     // Download task (not upload)
-    emitTransferEvent(fake, {
-      taskId: 't-dl',
-      sessionId: 's1',
-      sessionTitle: 'Session 1',
-      direction: 'download',
-      name: 'file.txt',
-      remotePath: '/home/user/file.txt',
-      transferred: 100,
-      total: 100,
-      state: 'succeeded',
-      createdAt: 1000
-    })
+    emitTransferEvent(
+      fake,
+      uploadTask('t-dl', {
+        direction: 'download',
+        remotePath: '/home/user/file.txt'
+      })
+    )
     expect(fake.mocks.sftp.list.mock.calls.length).toBe(listCallsBefore)
 
     // Upload to a different directory
-    emitTransferEvent(fake, {
-      taskId: 't-other-dir',
-      sessionId: 's1',
-      sessionTitle: 'Session 1',
-      direction: 'upload',
-      name: 'file.txt',
-      remotePath: '/var/log',
-      transferred: 100,
-      total: 100,
-      state: 'succeeded',
-      createdAt: 1000
-    })
+    emitTransferEvent(fake, uploadTask('t-other-dir', { remotePath: '/var/log/file.txt' }))
     expect(fake.mocks.sftp.list.mock.calls.length).toBe(listCallsBefore)
 
-    // Upload to the current directory (/home/user)
-    emitTransferEvent(fake, {
-      taskId: 't-match',
-      sessionId: 's1',
-      sessionTitle: 'Session 1',
-      direction: 'upload',
-      name: 'file.txt',
-      remotePath: '/home/user',
-      transferred: 100,
-      total: 100,
-      state: 'succeeded',
-      createdAt: 1000
-    })
+    // Upload to a sibling directory sharing a prefix
+    emitTransferEvent(fake, uploadTask('t-prefix', { remotePath: '/home/user2/file.txt' }))
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(listCallsBefore)
+
+    // Upload to a subdirectory is not a change to the displayed directory itself
+    emitTransferEvent(fake, uploadTask('t-subdir', { remotePath: '/home/user/docs/file.txt' }))
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(listCallsBefore)
+
+    // Upload to the current directory using the full remote file path
+    emitTransferEvent(fake, uploadTask('t-match', { remotePath: '/home/user/file.txt' }))
     await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(listCallsBefore + 1))
+  })
+
+  it('keeps refreshing for missing or legacy directory remote paths', async () => {
+    const { fake } = await renderExpandedPanel()
+    const before = fake.mocks.sftp.list.mock.calls.length
+
+    emitTransferEvent(fake, uploadTask('t-legacy', { remotePath: '/home/user' }))
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 1))
+
+    const missing = uploadTask('t-missing') as Partial<TransferTask>
+    delete missing.remotePath
+    emitTransferEvent(fake, missing as TransferTask)
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 2))
+  })
+
+  it('matches upload file paths at the filesystem root only for root entries', async () => {
+    const { fake } = await renderExpandedPanel('/')
+    const before = fake.mocks.sftp.list.mock.calls.length
+
+    emitTransferEvent(fake, uploadTask('t-nested', { remotePath: '/docs/file.txt' }))
+    emitTransferEvent(fake, uploadTask('t-other', { remotePath: '/tmp/file.txt' }))
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before)
+
+    emitTransferEvent(fake, uploadTask('t-root', { remotePath: '/file.txt' }))
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 1))
+  })
+
+  it('matches full upload file paths for a nested current directory', async () => {
+    const { fake } = await renderExpandedPanel('/home/user/docs')
+    const before = fake.mocks.sftp.list.mock.calls.length
+
+    emitTransferEvent(fake, uploadTask('t-parent', { remotePath: '/home/user/file.txt' }))
+    emitTransferEvent(fake, uploadTask('t-prefix', { remotePath: '/home/user/docs2/file.txt' }))
+    emitTransferEvent(fake, uploadTask('t-deeper', { remotePath: '/home/user/docs/sub/file.txt' }))
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before)
+
+    emitTransferEvent(fake, uploadTask('t-match', { remotePath: '/home/user/docs/file.txt' }))
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 1))
+  })
+
+  it('coalesces a burst of upload completions into one immediate and one trailing refresh', async () => {
+    const { fake } = await renderExpandedPanel()
+    const before = fake.mocks.sftp.list.mock.calls.length
+
+    act(() => {
+      emitTransferEvent(fake, uploadTask('u1', { remotePath: '/home/user/u1.txt' }))
+      emitTransferEvent(fake, uploadTask('u2', { remotePath: '/home/user/u2.txt' }))
+      emitTransferEvent(fake, uploadTask('u3', { remotePath: '/home/user/u3.txt' }))
+    })
+
+    // Three completions must not queue three redundant listings.
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 2))
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 2)
+  })
+
+  it('coalesces completions overlapping the trailing refresh without concurrent listings', async () => {
+    const { fake } = await renderExpandedPanel()
+    const before = fake.mocks.sftp.list.mock.calls.length
+    const releases: Array<() => void> = []
+    let activeLists = 0
+    let maxActiveLists = 0
+    fake.mocks.sftp.list.mockImplementation(async () => {
+      activeLists += 1
+      maxActiveLists = Math.max(maxActiveLists, activeLists)
+      try {
+        await new Promise<void>((resolve) => releases.push(resolve))
+        return listEntries()
+      } finally {
+        activeLists -= 1
+      }
+    })
+
+    // Leading refresh in flight.
+    act(() => {
+      emitTransferEvent(fake, uploadTask('u1', { remotePath: '/home/user/u1.txt' }))
+    })
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 1))
+    expect(releases).toHaveLength(1)
+
+    // Burst during leading refresh coalesces into one trailing pass.
+    act(() => {
+      emitTransferEvent(fake, uploadTask('u2', { remotePath: '/home/user/u2.txt' }))
+      emitTransferEvent(fake, uploadTask('u3', { remotePath: '/home/user/u3.txt' }))
+    })
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 1)
+
+    releases.shift()?.()
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 2))
+    expect(releases).toHaveLength(1)
+
+    // More completions during the trailing refresh queue another single pass.
+    act(() => {
+      emitTransferEvent(fake, uploadTask('u4', { remotePath: '/home/user/u4.txt' }))
+      emitTransferEvent(fake, uploadTask('u5', { remotePath: '/home/user/u5.txt' }))
+    })
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 2)
+
+    releases.shift()?.()
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 3))
+    expect(releases).toHaveLength(1)
+    releases.shift()?.()
+    await waitFor(() => expect(activeLists).toBe(0))
+
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 3)
+    expect(maxActiveLists).toBe(1)
+  })
+
+  it('ignores late upload refresh callbacks after the session changes', async () => {
+    const { fake, rerender } = await renderExpandedPanel()
+    const before = fake.mocks.sftp.list.mock.calls.length
+    const pending: Array<{ sessionId: string; release: () => void }> = []
+    fake.mocks.sftp.list.mockImplementation(async (sessionId) => {
+      await new Promise<void>((resolve) => pending.push({ sessionId, release: resolve }))
+      return listEntries()
+    })
+
+    act(() => {
+      emitTransferEvent(fake, uploadTask('u1', { remotePath: '/home/user/u1.txt' }))
+      emitTransferEvent(fake, uploadTask('u2', { remotePath: '/home/user/u2.txt' }))
+    })
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 1))
+
+    rerender(<SftpPanel sessionId="s2" connected expanded onToggle={vi.fn()} />)
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 2))
+    const s2Initial = pending.findIndex((entry) => entry.sessionId === 's2')
+    expect(s2Initial).toBeGreaterThanOrEqual(0)
+    pending.splice(s2Initial, 1)[0]?.release()
+    await screen.findByText('docs')
+
+    const emitToCurrentSubscription = (payload: TransferTask): void => {
+      const calls = fake.mocks.transfer.onTask.mock.calls
+      const cb = calls[calls.length - 1]?.[0] as ((task: TransferTask) => void) | undefined
+      if (!cb) throw new Error('no active transfer subscription')
+      cb(payload)
+    }
+
+    // Start an active refresh cycle on the new session.
+    act(() => {
+      emitToCurrentSubscription(
+        uploadTask('s2-u1', { sessionId: 's2', remotePath: '/home/user/s2-u1.txt' })
+      )
+    })
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 3))
+
+    // Completing the stale s1 refresh must not alter the s2 cycle or queue a
+    // trailing refresh for s1.
+    const staleS1 = pending.findIndex((entry) => entry.sessionId === 's1')
+    expect(staleS1).toBeGreaterThanOrEqual(0)
+    act(() => {
+      pending.splice(staleS1, 1)[0]?.release()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 3)
+
+    // The s2 cycle is still active, so this completion coalesces to trailing.
+    act(() => {
+      emitToCurrentSubscription(
+        uploadTask('s2-u2', { sessionId: 's2', remotePath: '/home/user/s2-u2.txt' })
+      )
+    })
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 3)
+
+    const s2Leading = pending.findIndex((entry) => entry.sessionId === 's2')
+    act(() => {
+      pending.splice(s2Leading, 1)[0]?.release()
+    })
+    await waitFor(() => expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 4))
+    expect(pending).toHaveLength(1)
+    const s2Trailing = pending.findIndex((entry) => entry.sessionId === 's2')
+    expect(s2Trailing).toBeGreaterThanOrEqual(0)
+    act(() => {
+      pending.splice(s2Trailing, 1)[0]?.release()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(fake.mocks.sftp.list.mock.calls.length).toBe(before + 4)
+    expect(pending).toHaveLength(0)
   })
 })
 
@@ -385,6 +567,36 @@ describe('SftpPanel context menu', () => {
         'readme.md'
       )
     )
+  })
+
+  it('hides Edit and never reads binary files from the context menu', async () => {
+    const fake = installFakeApi()
+    fake.mocks.sftp.cwd.mockResolvedValue('/home/user')
+    fake.mocks.sftp.list.mockResolvedValue([
+      {
+        name: 'photo.png',
+        path: '/home/user/photo.png',
+        isDirectory: false,
+        size: 4096,
+        modifyTime: 0
+      }
+    ])
+    renderWithI18n(<SftpPanel sessionId="s1" connected expanded onToggle={vi.fn()} />)
+    await screen.findByText('photo.png')
+
+    fireEvent.contextMenu(row('photo.png'))
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).not.toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Download' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Download' }))
+
+    await waitFor(() =>
+      expect(fake.mocks.transfer.chooseDownloadTarget).toHaveBeenCalledWith(
+        's1',
+        '/home/user/photo.png',
+        'photo.png'
+      )
+    )
+    expect(fake.mocks.sftp.readText).not.toHaveBeenCalled()
   })
 
   it('omits Edit and Download for directories', async () => {

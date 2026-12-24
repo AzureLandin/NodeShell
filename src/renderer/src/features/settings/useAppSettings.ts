@@ -131,7 +131,7 @@ export function useAppSettings(): {
       } catch {
         if (generation !== lifetime.current || revisions.current[key] !== revision) return
         setValues((current) => ({ ...current, [key]: confirmed.current[key] }))
-        notify(t('auth.connectionFailed'))
+        notify(t('settings.saveFailed'))
       }
     }
     const enqueue = (): void => {

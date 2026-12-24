@@ -4,7 +4,7 @@ import type { ConnectOptions, HostConfig } from '../../../../shared/types'
 import type { Confirmation } from '../../ui/confirmation'
 import { useNotify } from '../../ui/use-notify'
 import { hostKeyFingerprintLabel, localizeConnectError } from './connect-errors'
-import { ConnectError, useSessions, type UiSession } from './useSessions'
+import { ConnectError, SessionAttemptInvalidated, useSessions, type UiSession } from './useSessions'
 
 type ConnectionAction =
   | { type: 'connect'; host: HostConfig }
@@ -74,6 +74,13 @@ export function useConnectionFlow({
   const mounted = useRef(false)
   const prompted = useRef(new Set<string>())
 
+  const actionStillLive = (action: ConnectionAction): boolean => {
+    if (action.type === 'reconnect') {
+      return session.isSessionActive(action.session.sessionId, 'connecting')
+    }
+    return session.hasConnectingSession(action.host.id)
+  }
+
   useLayoutEffect(() => {
     mounted.current = true
     lifetime.current += 1
@@ -89,45 +96,57 @@ export function useConnectionFlow({
 
   const maybeSaveCredentials = async (
     host: HostConfig,
+    sessionId: string,
     password: string | undefined,
     generation: number
   ): Promise<void> => {
-    const latest = (await refreshHosts())?.find((item) => item.id === host.id)
-    if (
-      generation !== lifetime.current ||
-      !latest ||
-      latest.credentialsPrompted ||
-      prompted.current.has(latest.id)
-    )
-      return
-    prompted.current.add(latest.id)
-    const save = await askConfirm({
-      title: t('auth.saveCredentialsTitle'),
-      message: t('auth.saveCredentials', { name: latest.name }),
-      confirmLabel: t('auth.saveCredentialsConfirm'),
-      cancelLabel: t('auth.saveCredentialsSkip')
-    })
-    if (generation !== lifetime.current) return
+    const ownsSession = (): boolean =>
+      generation === lifetime.current && session.isSessionActive(sessionId, 'connected')
+    if (!ownsSession()) return
+    let promptedId: string | null = null
+    let retainPrompt = false
     try {
+      const latest = (await refreshHosts())?.find((item) => item.id === host.id)
+      if (
+        !ownsSession() ||
+        !latest ||
+        latest.credentialsPrompted ||
+        prompted.current.has(latest.id)
+      )
+        return
+      prompted.current.add(latest.id)
+      promptedId = latest.id
+      const save = await askConfirm({
+        title: t('auth.saveCredentialsTitle'),
+        message: t('auth.saveCredentials', { name: latest.name }),
+        confirmLabel: t('auth.saveCredentialsConfirm'),
+        cancelLabel: t('auth.saveCredentialsSkip')
+      })
+      if (!ownsSession()) return
       if (!save) {
         await window.api.credentials.markPrompted(latest.id, false)
+        if (!ownsSession()) return
       } else {
         const available = await window.api.credentials.isAvailable()
-        if (generation !== lifetime.current) return
+        if (!ownsSession()) return
         if (!available) {
           notify(t('auth.credentialsUnavailable'))
           await window.api.credentials.markPrompted(latest.id, false)
+          if (!ownsSession()) return
         } else {
           await window.api.credentials.save(latest.id, {
             ...(password ? { password } : {}),
             ...(latest.privateKeyPath ? { privateKeyPath: latest.privateKeyPath } : {})
           })
+          if (!ownsSession()) return
         }
       }
-      if (generation === lifetime.current) await refreshHosts()
+      if (ownsSession()) await refreshHosts()
+      retainPrompt = ownsSession()
     } catch (error) {
-      prompted.current.delete(latest.id)
-      if (generation === lifetime.current) reportCredentialError(error)
+      if (ownsSession()) reportCredentialError(error)
+    } finally {
+      if (promptedId && !retainPrompt) prompted.current.delete(promptedId)
     }
   }
 
@@ -139,12 +158,17 @@ export function useConnectionFlow({
     if (action.type === 'connect') onConnectStart()
     const { host } = action
     let nextOptions = options
+    let connectedSessionId: string | null = null
     try {
       while (generation === lifetime.current) {
         try {
-          if (action.type === 'connect') await session.connect(host, nextOptions)
-          else await session.reconnect(action.session, host, nextOptions)
+          if (action.type === 'connect') {
+            connectedSessionId = await session.connect(host, nextOptions)
+          } else {
+            await session.reconnect(action.session, host, nextOptions)
+          }
         } catch (error) {
+          if (error instanceof SessionAttemptInvalidated) return
           if (generation !== lifetime.current) return
           if (
             error instanceof ConnectError &&
@@ -166,6 +190,7 @@ export function useConnectionFlow({
               )
             })
             if (generation !== lifetime.current) return
+            if (!actionStillLive(action)) return
             if (accept) {
               nextOptions = { ...nextOptions, acceptHostKey: true }
               dispatch({ type: 'start', action })
@@ -192,8 +217,10 @@ export function useConnectionFlow({
         }
         if (generation !== lifetime.current) return
         if (action.type === 'connect') {
+          if (!connectedSessionId || !session.isSessionActive(connectedSessionId, 'connected'))
+            return
           dispatch({ type: 'credentials' })
-          await maybeSaveCredentials(host, options?.password, generation)
+          await maybeSaveCredentials(host, connectedSessionId, options?.password, generation)
         }
         return
       }
@@ -230,6 +257,9 @@ export function useConnectionFlow({
   }
 
   const cancelConnect = (): void => {
+    if (state.phase !== 'idle' && state.phase !== 'password') {
+      session.abortConnectingUi(state.action.host.id)
+    }
     void (async () => {
       try {
         await window.api.sessions.cancelConnect()

@@ -2,6 +2,7 @@ package localpathguard
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -294,4 +295,89 @@ func mustResolveTarget(t *testing.T, p, home string) error {
 	t.Helper()
 	_, err := ResolveTarget(p, home)
 	return err
+}
+
+func TestOpenExistingAbsoluteInHomeSymlink(t *testing.T) {
+	home := t.TempDir()
+	target := filepath.Join(home, "data", "safe")
+	writeFile(t, target, "inside")
+	link := filepath.Join(home, "alias")
+	makeSymlink(t, target, link)
+	f, display, info, err := OpenExisting(link, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	assertSameResolvedPath(t, display, target)
+	got, err := io.ReadAll(f)
+	if err != nil || !info.Mode().IsRegular() || string(got) != "inside" {
+		t.Fatalf("opened %q (%v, %v)", got, info, err)
+	}
+}
+
+func TestRootRejectsAncestorSwapAfterResolution(t *testing.T) {
+	home, outside := t.TempDir(), t.TempDir()
+	src := filepath.Join(home, "sub", "file")
+	writeFile(t, src, "inside")
+	writeFile(t, filepath.Join(outside, "file"), "outside secret")
+	boundary, err := OpenHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer boundary.Close()
+	rel, _, err := boundary.existing(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Dir(src), filepath.Join(home, "old")); err != nil {
+		t.Fatal(err)
+	}
+	makeSymlink(t, outside, filepath.Dir(src))
+	if f, _, err := openSource(boundary.root, rel); err == nil {
+		_ = f.Close()
+		t.Fatal("opened file outside the pinned root")
+	} else if !errors.Is(err, ErrNotReadable) || strings.Contains(err.Error(), outside) {
+		t.Fatalf("unsanitized error: %v", err)
+	}
+}
+
+func TestRootCommitRejectsParentSwapAndRemovesTemp(t *testing.T) {
+	home, outside := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(home, "sub", "file"), "old")
+	victim := filepath.Join(outside, "file")
+	writeFile(t, victim, "victim")
+	b, err := OpenHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	dst, err := b.DownloadTarget(filepath.Join("sub", "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := dst.CreateTemp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tmp.Close() })
+	if _, err := tmp.WriteString("new"); err != nil {
+		t.Fatal(err)
+	}
+	oldDir := filepath.Join(home, "old")
+	if err := os.Rename(filepath.Join(home, "sub"), oldDir); err != nil {
+		t.Fatal(err)
+	}
+	makeSymlink(t, outside, filepath.Join(home, "sub"))
+	if err := dst.Commit(tmp); err == nil {
+		t.Fatal("published after parent swap")
+	}
+	_ = dst.Close()
+	entries, err := os.ReadDir(oldDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "file" {
+		t.Fatalf("temps left: %v %v", entries, err)
+	}
+	got, err := os.ReadFile(victim)
+	if err != nil || string(got) != "victim" {
+		t.Fatalf("escaped download: %q %v", got, err)
+	}
 }

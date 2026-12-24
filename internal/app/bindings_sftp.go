@@ -207,7 +207,8 @@ func (a *App) TransferGetTasks() ([]sftpservice.TransferTaskDTO, error) {
 }
 
 // TransferEnqueueUpload enqueues local file paths for upload into remoteDir.
-func (a *App) TransferEnqueueUpload(sessionID, remoteDir string, localPaths []string) ([]string, error) {
+func (a *App) TransferEnqueueUpload(sessionID, remoteDir string, localPaths []string) (ids []string, err error) {
+	defer a.diagnose(diagOperationTransferEnqueueUpload, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return nil, err
@@ -216,7 +217,8 @@ func (a *App) TransferEnqueueUpload(sessionID, remoteDir string, localPaths []st
 }
 
 // TransferEnqueueDownload enqueues a single file download from remotePath to localPath.
-func (a *App) TransferEnqueueDownload(sessionID, remotePath, localPath string) (string, error) {
+func (a *App) TransferEnqueueDownload(sessionID, remotePath, localPath string) (id string, err error) {
+	defer a.diagnose(diagOperationTransferEnqueueDownload, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return "", err
@@ -225,7 +227,8 @@ func (a *App) TransferEnqueueDownload(sessionID, remotePath, localPath string) (
 }
 
 // TransferChooseUploadFiles opens the file chooser dialog and enqueues selected files.
-func (a *App) TransferChooseUploadFiles(sessionID, remoteDir string) ([]string, error) {
+func (a *App) TransferChooseUploadFiles(sessionID, remoteDir string) (ids []string, err error) {
+	defer a.diagnose(diagOperationTransferChooseUpload, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return nil, err
@@ -245,7 +248,8 @@ func (a *App) TransferChooseUploadFiles(sessionID, remoteDir string) ([]string, 
 }
 
 // TransferChooseDownloadTarget opens the save file dialog and enqueues the download.
-func (a *App) TransferChooseDownloadTarget(sessionID, remotePath, defaultName string) (string, error) {
+func (a *App) TransferChooseDownloadTarget(sessionID, remotePath, defaultName string) (id string, err error) {
+	defer a.diagnose(diagOperationTransferChooseDownload, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return "", err
@@ -274,7 +278,8 @@ func (a *App) TransferCancel(taskID string) error {
 }
 
 // TransferRetry retries a failed or cancelled transfer task.
-func (a *App) TransferRetry(taskID string) (string, error) {
+func (a *App) TransferRetry(taskID string) (id string, err error) {
+	defer a.diagnose(diagOperationTransferRetry, &err)()
 	tm, err := a.transferManager()
 	if err != nil {
 		return "", err

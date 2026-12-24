@@ -19,7 +19,7 @@ const SSH_CODES: ReadonlySet<string> = new Set([
 
 const IPC_ERR_PREFIX = 'NODESHELL_ERR:'
 
-export function isAppError(err: unknown): err is AppError {
+function isAppError(err: unknown): err is AppError {
   if (!err || typeof err !== 'object') return false
   const o = err as Record<string, unknown>
   return typeof o.code === 'string' && typeof o.message === 'string' && SSH_CODES.has(o.code)
@@ -107,12 +107,4 @@ export function parseIpcThrownError(e: unknown): { code?: SshErrorCode; message:
   if (fromJson) return fromJson
 
   return { message: payload || 'Connection failed' }
-}
-
-export async function withIpcErrors<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn()
-  } catch (err) {
-    throw toIpcThrownError(err)
-  }
 }

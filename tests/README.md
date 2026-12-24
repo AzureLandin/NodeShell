@@ -58,6 +58,29 @@ go test . -count=1
 
 根包测试依赖 `main.go` 嵌入的 `frontend/dist/`，因此需先构建前端。完整检查顺序和平台要求见根目录 `AGENTS.md`。历史报告中的旧目录描述保留当时的上下文，当前目录约定以本指南为准。
 
+新增的 `contracts/ipc-contract.test.ts` 在加载时通过 `go run tests/contracts/ipc-go.go` 解析 Go 声明，核对 Wails binding 名称与参数个数、IPC 错误码、事件名和 DTO 字段；因此运行包含该契约的 `npm test` 需要 PATH 中存在 Go 工具链，仅跑不涉及该契约的定向测试时不需要。
+
+## 包体积与原生 WebView smoke
+
+包体积检查先构建带 manifest 的前端，再运行脚本：
+
+```bash
+npm run build:wails -- --manifest
+node scripts/check-bundle.mjs
+```
+
+脚本读取 `frontend/dist/.vite/manifest.json`，统计从 `index.html` 入口可达的静态 JS import 文件总大小并与 1.5 MB 预算比较；动态 import（例如懒加载的编辑器分块）和非初始加载资源不计入。CI 在 `go vet` / `go test` 前执行该检查并删除 `frontend/dist/.vite`，避免 manifest 被嵌入打包产物。
+
+macOS 可选原生 WebView smoke 在构建前端后手动运行，不属于 `npm test` 或 CI：
+
+```bash
+python3 scripts/webview-smoke.py --dist frontend/dist --timeout 30
+```
+
+脚本要求 macOS 和 Go 工具链，在临时目录复制源码与 dist 注入探针，用隔离的临时 `HOME` / `XDG_CONFIG_HOME` 构建并启动 Wails 应用，检查可见的 React 外壳与设置按钮、`AppGetVersion` 返回值、设置弹窗显示、`SettingsSet` 将 `terminalFontSize` 标记写入隔离配置以及正常退出。它不验证其他平台、安装包与签名、MCP smoke、真实 SSH 连接，也不替代人工验收中的剪贴板、IME、原生焦点、布局和性能检查。
+
+SSH 会话生命周期的压力测试、终端/SFTP 基准和 macOS 人工验收方法见 `docs/design/performance-checks.md`。
+
 ## 运行产物与临时脚本
 
 正式测试、公共辅助代码、必要的测试数据以及 CI 使用的 smoke 和打包脚本随代码一起追踪。个人一次性调试脚本放在 `scripts/local/`，该目录已加入 `.gitignore`；需要团队复用的脚本应放回受版本控制的目录。

@@ -1,8 +1,6 @@
 {
   "hosts": {
-    "title": "Hosts",
     "new": "New host",
-    "empty": "No hosts yet",
     "connect": "Connect",
     "edit": "Edit",
     "delete": "Delete",
@@ -32,7 +30,6 @@
     "browse": "Browse",
     "cancel": "Cancel",
     "save": "Save",
-    "create": "Create",
     "createAndConnect": "Create & connect",
     "saving": "Saving…"
   },
@@ -84,10 +81,15 @@
     "confirm": "OK",
     "cancel": "Cancel"
   },
+  "app": {
+    "errorTitle": "Something went wrong",
+    "retry": "Retry"
+  },
   "settings": {
     "open": "Settings",
     "title": "Settings",
     "back": "Back",
+    "saveFailed": "Failed to save setting",
     "navGeneral": "General",
     "navGeneralHint": "Language, appearance, terminal, and permissions.",
     "navAgent": "Agent",
@@ -102,7 +104,6 @@
     "terminal": "Terminal",
     "fontFamily": "Font",
     "fontSize": "Font size",
-    "mcp": "MCP",
     "mcpIdleTimeout": "Session idle timeout (minutes)",
     "mcpMaxSessions": "Max concurrent sessions",
     "mcpHint": "Limits idle disconnect and concurrency for Agent SSH via MCP. Tool confirmation is separate from the built-in assistant.",
@@ -182,20 +183,9 @@
     "permissionAllow": "Allow",
     "permissionDeny": "Deny"
   },
-  "about": {
-    "open": "About",
-    "title": "About NodeShell",
-    "version": "Version {{version}}",
-    "tagline": "Desktop SSH client with terminal, SFTP, monitor, and MCP.",
-    "author": "Author",
-    "license": "License",
-    "licenseNote": "Released as open source under the MIT License.",
-    "back": "Back to settings"
-  },
   "sidebar": {
-    "placeholderTitle": "Monitor",
-    "placeholderBody": "System monitoring will appear here later.",
-    "railLabel": "App"
+    "railLabel": "App",
+    "tabsLabel": "Workspace panels"
   },
   "agent": {
     "title": "Agent",
@@ -218,9 +208,7 @@
     "toolRead": "Read",
     "toolListed": "Listed",
     "toolWrote": "Wrote",
-    "toolCalled": "{{name}}",
-    "you": "You",
-    "assistant": "Agent"
+    "toolCalled": "{{name}}"
   },
   "permission": {
     "title": "Permission required",
@@ -240,9 +228,7 @@
     "title": "Monitor",
     "hide": "Hide monitor",
     "show": "Show monitor",
-    "needSession": "Connect a session to view remote CPU, memory, and network.",
     "unavailable": "Monitoring unavailable (Linux /proc required).",
-    "sampling": "Sampling…",
     "cpu": "CPU",
     "memory": "Memory",
     "swap": "Swap",
@@ -260,7 +246,6 @@
     "headerTitle": "Port Forwarding",
     "connected": "Connected",
     "disconnected": "Disconnected",
-    "needSession": "Connect a session to forward remote ports.",
     "unconnectedTitle": "No Active Session",
     "unconnectedHint": "Connect to a session to discover remote listening ports",
     "refresh": "Refresh",
@@ -270,7 +255,6 @@
     "copy": "Copy",
     "copied": "Copied",
     "open": "Open",
-    "empty": "No listening TCP ports found.",
     "emptyTitle": "No Ports Found",
     "emptyHint": "Refresh to scan for remote listening services",
     "loading": "Discovering remote ports…",
@@ -279,7 +263,6 @@
     "discoveredCount": "{{count}} ports discovered",
     "discoveredCount_one": "{{count}} port discovered",
     "forwardedCount": "{{count}} forwarded",
-    "forwardedCount_one": "{{count}} forwarded",
     "statusMapped": "Forwarded",
     "statusUnmapped": "Unmapped",
     "statusMapping": "Forwarding…",
@@ -321,10 +304,6 @@
     "dropToUpload": "Drop to upload to current folder",
     "dropFilesOnly": "Only files can be dropped (folders are not supported)",
     "download": "Download",
-    "downloading": "Downloading",
-    "uploading": "Uploading",
-    "downloadDone": "Download complete",
-    "uploadDone": "Upload complete",
     "mkdir": "New folder",
     "rename": "Rename",
     "delete": "Delete",
@@ -362,9 +341,14 @@
     "upload": "Upload",
     "download": "Download",
     "cancel": "Cancel",
+    "loadFailed": "Failed to load transfers",
+    "cancelFailed": "Failed to cancel transfer",
     "retry": "Retry",
+    "retrying": "Retrying…",
+    "retryFailed": "Failed to retry transfer",
     "clear": "Clear",
-    "speed": "{{speed}}",
+    "clearFailed": "Failed to clear transfer",
+    "clearCompletedFailed": "Failed to clear completed transfers",
     "eta": "{{eta}} left",
     "calculating": "Calculating…",
     "almostDone": "Almost done",

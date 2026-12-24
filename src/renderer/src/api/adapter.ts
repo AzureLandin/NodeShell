@@ -287,6 +287,3 @@ export function createApi(bridge: ApiBridge): ElectronApi {
     }
   }
 }
-
-export { notImplementedError } from './bridge'
-export type { ApiBridge, NotImplementedError } from './bridge'

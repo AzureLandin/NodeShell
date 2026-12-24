@@ -2,13 +2,19 @@ package mcpcli
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"nodeshell/internal/apperror"
@@ -16,6 +22,7 @@ import (
 	"nodeshell/internal/knownhosts"
 	"nodeshell/internal/sessions"
 	"nodeshell/internal/sftpservice"
+	"nodeshell/internal/sshclient"
 	"nodeshell/internal/sshtest"
 )
 
@@ -352,25 +359,24 @@ func TestMcpPhase2RunCommandDetailed(t *testing.T) {
 	out := callString(t, rt, "run_command", map[string]any{
 		"sessionId": sid, "command": "pwd", "directory": "/var/my dir",
 	}).(string)
-	wantCmd := "cd -- '/var/my dir' && pwd"
+	wantCmd := "cd -- '/var/my dir' || exit $?\npwd"
 	if gotCmd != wantCmd || out != wantCmd {
 		t.Fatalf("gotCmd=%q out=%q, want %q", gotCmd, out, wantCmd)
 	}
 
-	// Non-zero exit preserves stdout + stderr + [exit code] N.
-	out = callString(t, rt, "run_command", map[string]any{
-		"sessionId": sid, "command": "fail-with-output",
-	}).(string)
-	if out != "partial out\n[stderr]\nerr detail\n[exit code] 2" {
-		t.Fatalf("non-zero output = %q", out)
+	// A non-zero remote command is an MCP tool failure with the full output.
+	ms := newMCPSession(t, rt)
+	for i, tc := range []struct{ command, output string }{
+		{"fail-with-output", "partial out\n[stderr]\nerr detail\n[exit code] 2"},
+		{"fail-empty", "[exit code] 1"},
+	} {
+		r := resultOf(t, ms.send(toolRunRequest(i+1, sid, tc.command)))
+		if r["isError"] != true || toolText(t, r) != tc.output {
+			t.Fatalf("%s result = %v, want isError with %q", tc.command, r, tc.output)
+		}
 	}
-
-	// Non-zero exit with empty streams returns [exit code] N.
-	out = callString(t, rt, "run_command", map[string]any{
-		"sessionId": sid, "command": "fail-empty",
-	}).(string)
-	if out != "[exit code] 1" {
-		t.Fatalf("empty non-zero output = %q", out)
+	if err := ms.close(); err != nil {
+		t.Fatal(err)
 	}
 
 	// maxOutputBytes truncation returns coded Unknown error with [truncated] tag.
@@ -495,4 +501,245 @@ func TestMcpPhase2SftpReadPagedWriteAppendAndTrees(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(dlTree, "nested", "item.txt")); err != nil || string(got) != "item" {
 		t.Fatalf("downloaded nested/item.txt = %q (err=%v)", got, err)
 	}
+}
+
+func TestMCPHostKeyRetryCannotApproveRotatedKey(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		name := "unknown"
+		if known {
+			name = "changed"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv := sshtest.New(t)
+			srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+			dir := t.TempDir()
+			h, k := hosts.New(dir), knownhosts.New(dir)
+			const host = "127.0.0.1"
+			port := splitPort(t, srv.Addr)
+			cfg, err := h.Create(hosts.HostInput{Name: "rotate", Host: host, Port: port, Username: "user", AuthMethod: "password"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			knownPath := filepath.Join(dir, "known_hosts.json")
+			var before []byte
+			var code = apperror.HostKeyUnknown
+			if known {
+				code = apperror.HostKeyChanged
+				if err := k.Remember(host, port, srv.HostKeyFingerprint()); err != nil {
+					t.Fatal(err)
+				}
+				before, err = os.ReadFile(knownPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv.SetHostKey()
+			}
+			rt := New(Deps{Hosts: h})
+			m := sessions.New(sessions.Deps{Hosts: h, HostKeys: k, Sink: rt.Sink()})
+			rt.SetManager(m)
+			t.Cleanup(rt.DisposeAll)
+			args := map[string]any{"hostId": cfg.Id, "password": "secret"}
+			_, err = rt.Call(context.Background(), "connect_host", args)
+			var first *sshclient.Error
+			if !errors.As(err, &first) || first.Code != code || first.Fingerprint != srv.HostKeyFingerprint() {
+				t.Fatalf("first connect: %v", err)
+			}
+			srv.SetHostKey()
+			args["acceptHostKey"], args["expectedFingerprint"] = true, "SHA256:"+first.Fingerprint
+			_, err = rt.Call(context.Background(), "connect_host", args)
+			var mismatch *sshclient.Error
+			if !errors.As(err, &mismatch) || mismatch.Code != code || mismatch.Fingerprint != srv.HostKeyFingerprint() || mismatch.Previous != first.Previous || !strings.Contains(err.Error(), "does not match") || srv.AuthAttempts() != 0 {
+				t.Fatalf("mismatch=%+v, auth=%d", mismatch, srv.AuthAttempts())
+			}
+			after, err := os.ReadFile(knownPath)
+			if known && (err != nil || string(before) != string(after)) || !known && !os.IsNotExist(err) {
+				t.Fatalf("rejected retry changed trust store: %v", err)
+			}
+			args["expectedFingerprint"] = mismatch.Fingerprint
+			res := callString(t, rt, "connect_host", args).(ConnectResult)
+			if res.SessionID == "" || srv.AuthAttempts() == 0 {
+				t.Fatal("verified retry did not authenticate")
+			}
+			fresh := knownhosts.New(dir)
+			if err := fresh.Load(); err != nil {
+				t.Fatal(err)
+			}
+			check, err := fresh.Check(host, port, mismatch.Fingerprint)
+			if err != nil || check.Status != "ok" {
+				t.Fatalf("on-disk fingerprint: %+v (%v)", check, err)
+			}
+		})
+	}
+}
+
+func TestMCPIsolatedSFTPCancelKeepsOtherRequestAndGUICwd(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "work")
+	if err := os.Mkdir(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "keep.txt"), []byte("healthy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	var channels atomic.Int32
+	slowReady, slowClosed, goodReady, allowGood := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		req, ok := <-reqs
+		if !ok || req.Type != "subsystem" {
+			return
+		}
+		switch channels.Add(1) {
+		case 2:
+			_ = req.Reply(true, nil)
+			var init [9]byte
+			if _, err := io.ReadFull(ch, init[:]); err != nil {
+				return
+			}
+			if _, err := ch.Write([]byte{0, 0, 0, 5, 2, 0, 0, 0, 3}); err != nil {
+				return
+			}
+			var firstPacketHeader [5]byte
+			if _, err := io.ReadFull(ch, firstPacketHeader[:]); err != nil || firstPacketHeader[4] != 16 {
+				return
+			}
+			close(slowReady)
+			_, _ = io.Copy(io.Discard, ch)
+			close(slowClosed)
+			return
+		case 3:
+			close(goodReady)
+			select {
+			case <-allowGood:
+			case <-reqs:
+				return
+			}
+		}
+		_ = req.Reply(true, nil)
+		server, err := sftp.NewServer(ch, sftp.WithServerWorkingDirectory(root))
+		if err == nil {
+			_ = server.Serve()
+		}
+		_ = ch.Close()
+	})
+	dir := t.TempDir()
+	h, k := hosts.New(dir), knownhosts.New(dir)
+	port := splitPort(t, srv.Addr)
+	cfg, err := h.Create(hosts.HostInput{Name: "isolated", Host: "127.0.0.1", Port: port, Username: "user", AuthMethod: "password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Remember("127.0.0.1", port, srv.HostKeyFingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	manager := sessions.New(sessions.Deps{Hosts: h, HostKeys: k})
+	t.Cleanup(manager.DisposeAll)
+	svc := sftpservice.New(sftpservice.Deps{Opener: manager, Home: t.TempDir()})
+	t.Cleanup(svc.DisposeAll)
+	connected, err := manager.ConnectHeadless(context.Background(), cfg.Id, sessions.ConnectOptions{Password: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := connected.SessionID
+	wantCwd, err := svc.Chdir(id, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Guest models the built-in Agent sharing this GUI session.
+	rt := New(Deps{GuestSessions: true, Manager: manager, SFTP: svc})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	slow := make(chan error, 1)
+	go func() { _, err := rt.SftpRead(ctx, id, "keep.txt"); slow <- err }()
+	select {
+	case <-slowReady:
+	case <-time.After(time.Second):
+		t.Fatal("first request did not reach live SFTP stall")
+	}
+	good := make(chan error, 1)
+	go func() {
+		got, err := rt.SftpRead(context.Background(), id, "keep.txt")
+		if err == nil && got.Content != "healthy" {
+			err = errors.New("unexpected read content")
+		}
+		good <- err
+	}()
+	select {
+	case <-goodReady:
+	case <-time.After(time.Second):
+		t.Fatal("second request was not isolated")
+	}
+	cancel()
+	select {
+	case err := <-slow:
+		if apperror.CodeOf(err) != apperror.Cancelled {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled request hung")
+	}
+	select {
+	case <-slowClosed:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled channel was not closed")
+	}
+	if got, err := svc.Cwd(id); err != nil || got != wantCwd {
+		t.Fatalf("GUI cwd changed: %q %v", got, err)
+	}
+	if _, got, err := svc.ReadText(id, "keep.txt", 128); err != nil || got != "healthy" {
+		t.Fatalf("GUI read after cancellation: %q %v", got, err)
+	}
+	close(allowGood)
+	select {
+	case err := <-good:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("healthy request did not finish")
+	}
+	if n := channels.Load(); n != 3 {
+		t.Fatalf("expected shared GUI channel plus two leases, got %d", n)
+	}
+}
+
+func TestMcpConcurrentSftpListReturnsMatchingEntries(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"first", "second"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name, name+".txt"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(string, string) bool { return true })
+	srv.EnableSFTP(root, false)
+	rt, _, _, _, host := newIntegrationRuntimeWithServer(t, srv, t.TempDir())
+	t.Cleanup(rt.DisposeAll)
+	sid := callString(t, rt, "connect_host", map[string]any{"hostId": host.Id, "password": "secret"}).(ConnectResult).SessionID
+
+	base, err := rt.SftpList(context.Background(), sid, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, name := range []string{"first", "second"} {
+		wg.Go(func() {
+			<-start
+			remoteDir := path.Join(base.Cwd, name)
+			for range 20 {
+				res, err := rt.SftpList(context.Background(), sid, remoteDir)
+				if err != nil || res.Cwd != remoteDir || len(res.Entries) != 1 || res.Entries[0].Name != name+".txt" {
+					t.Errorf("listing %s = %+v, %v", remoteDir, res, err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
 }

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -49,6 +50,10 @@ func (s *Service) invokeTool(ctx context.Context, sessionID, title, name, argume
 		return toolError(errf(apperror.Unknown, "Remote tools are unavailable")), summary, false
 	}
 	result, err := s.tools.Call(ctx, sessionID, title, name, args)
+	var exitErr *mcpcli.CommandExitError
+	if errors.As(err, &exitErr) {
+		return capResult(exitErr.Output), summary, false
+	}
 	if err != nil {
 		return toolError(err), summary, false
 	}

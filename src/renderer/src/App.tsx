@@ -151,16 +151,8 @@ function AppContent(): React.JSX.Element {
         settings={
           settingsOpen
             ? {
-                ...settings.values,
-                onLanguageChange: (value) => settings.change('language', value),
-                onThemePreferenceChange: (value) => settings.change('themePreference', value),
-                onTerminalFontFamilyChange: (value) => settings.change('terminalFontFamily', value),
-                onTerminalFontSizeChange: (value) => settings.change('terminalFontSize', value),
-                onMcpIdleTimeoutMinutesChange: (value) =>
-                  settings.change('mcpIdleTimeoutMinutes', value),
-                onMcpMaxSessionsChange: (value) => settings.change('mcpMaxSessions', value),
-                onMcpPermissionModeChange: (value) => settings.change('mcpPermissionMode', value),
-                onPermissionPolicyChange: (value) => settings.change('permissionPolicy', value),
+                values: settings.values,
+                onChange: settings.change,
                 onClose: () => setSettingsOpen(false)
               }
             : null

@@ -51,7 +51,7 @@ Toolchain: Go 1.26, Node 22 (CI), Wails v2.13. The Wails CLI is not an npm depen
 - Tunnel reads and commands have separate revisions and a session lifetime. Invalidate earlier reads when sending a command, block duplicate commands synchronously, stop unsent batch items after a session change, and never let old completion/error/finally callbacks update a new session. Do not automatically reverse an already-sent backend command when its UI owner disappears.
 - Vite root is `src/renderer` and output is `frontend/dist`. Vitest only includes `tests/**/*.test.{ts,tsx}`.
 - Go errors crossing IPC implement `ErrorCode() string` using codes from `internal/apperror`; the frontend whitelist is `SSH_CODES` in `src/shared/ipc-error.ts`. Keep both lists in sync, or codes collapse to `UNKNOWN`.
-- MCP exposes exactly 10 tools. The count is asserted in `internal/mcpcli/runmcp_test.go` and both `scripts/mcp-smoke.*`; update all of them (and the README) when changing tools. `--mcp` must write protocol only to stdout and nothing to stderr during the smoke test.
+- MCP exposes exactly 14 tools. The count is asserted in `internal/mcpcli/runmcp_test.go` and both `scripts/mcp-smoke.*`; update all of them (and the README) when changing tools. `--mcp` must write protocol only to stdout and nothing to stderr during the smoke test.
 - The product is Wails-only: `tests/contracts/runtime-dependencies.test.ts` rejects Electron/`ssh2`/MCP SDK dependencies and generic `dev`/`build` scripts. Do not reintroduce them.
 
 ## Security and data invariants

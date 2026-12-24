@@ -19,22 +19,37 @@ import {
   formatEta,
   formatSpeed,
   useTransferTasks,
+  type TransferActionError,
   type TransferTaskWithMetrics
 } from './useTransferTasks'
+import { useNotify } from '../../ui/use-notify'
 import { PopoverClose, PopoverRoot, PopoverSurface, PopoverTrigger } from '../../ui/popover'
 
 const classes = bindStyles(styles)
 
 export function TransferCenter(): React.JSX.Element {
   const { t } = useTranslation()
+  const notify = useNotify()
   const [isOpen, setIsOpen] = useState(false)
   const [isHovered, setIsHovered] = useState(false)
 
-  const { tasks, activeCount, cancellingIds, cancel, retry, clear, clearCompleted } =
-    useTransferTasks(isOpen || isHovered)
+  const handleTransferError = useCallback(
+    (action: TransferActionError): void => {
+      if (action === 'load') notify(t('transfer.loadFailed'))
+      else if (action === 'retry') notify(t('transfer.retryFailed'))
+      else if (action === 'cancel') notify(t('transfer.cancelFailed'))
+      else if (action === 'clear') notify(t('transfer.clearFailed'))
+      else notify(t('transfer.clearCompletedFailed'))
+    },
+    [notify, t]
+  )
+
+  const { tasks, activeCount, cancellingIds, retryingIds, cancel, retry, clear, clearCompleted } =
+    useTransferTasks(isOpen || isHovered, handleTransferError)
 
   const handleOpenChange = useCallback((open: boolean): void => {
     setIsOpen(open)
+    if (!open) setIsHovered(false)
   }, [])
 
   const hasCompleted = tasks.some(
@@ -135,6 +150,7 @@ export function TransferCenter(): React.JSX.Element {
                   key={task.taskId}
                   task={task}
                   isCancelling={cancellingIds.has(task.taskId)}
+                  isRetrying={retryingIds.has(task.taskId)}
                   onCancel={() => void cancel(task.taskId)}
                   onRetry={() => void retry(task.taskId)}
                   onClear={() => void clear(task.taskId)}
@@ -151,12 +167,14 @@ export function TransferCenter(): React.JSX.Element {
 function TransferTaskCard({
   task,
   isCancelling,
+  isRetrying,
   onCancel,
   onRetry,
   onClear
 }: {
   task: TransferTaskWithMetrics
   isCancelling: boolean
+  isRetrying: boolean
   onCancel: () => void
   onRetry: () => void
   onClear: () => void
@@ -248,6 +266,7 @@ function TransferTaskCard({
             `transfer-progress-bar-bg${isRunning || isFinalizing ? ' is-animating' : ''}`
           )}
           role="progressbar"
+          aria-label={task.name}
           aria-valuenow={percent}
           aria-valuemin={0}
           aria-valuemax={100}
@@ -297,10 +316,21 @@ function TransferTaskCard({
               type="button"
               className={classes('transfer-action-btn btn-retry')}
               onClick={onRetry}
+              disabled={isRetrying}
+              aria-busy={isRetrying || undefined}
               title={t('transfer.retry')}
             >
-              <FontAwesomeIcon icon={faRotateRight} aria-hidden />
-              <span>{t('transfer.retry')}</span>
+              {isRetrying ? (
+                <>
+                  <FontAwesomeIcon icon={faSpinner} spin aria-hidden />
+                  <span>{t('transfer.retrying')}</span>
+                </>
+              ) : (
+                <>
+                  <FontAwesomeIcon icon={faRotateRight} aria-hidden />
+                  <span>{t('transfer.retry')}</span>
+                </>
+              )}
             </button>
           )}
 

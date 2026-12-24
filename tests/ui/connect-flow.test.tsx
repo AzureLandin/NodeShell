@@ -4,6 +4,7 @@ import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from '../../src/renderer/src/App'
 import { emitSessionEvent, installFakeApi, renderWithI18n, type FakeApi } from '../support/helpers'
+import { deferred } from '../support/deferred'
 import type { AppSettings, HostConfig } from '../../src/shared/types'
 
 /**
@@ -97,6 +98,12 @@ function hostRow(name: string): HTMLElement {
 function passwordModal(): HTMLElement {
   const el = document.querySelector('.password-modal')
   if (!el) throw new Error('password modal not found')
+  return el as HTMLElement
+}
+
+function sessionTabBar(): HTMLElement {
+  const el = document.querySelector('.session-tab-bar')
+  if (!el) throw new Error('session tab bar not found')
   return el as HTMLElement
 }
 
@@ -388,7 +395,7 @@ describe('App notifications', () => {
       expect(fake.mocks.settings.set).toHaveBeenCalledWith({ themePreference: 'light' })
     )
     expect(theme).toHaveTextContent('System')
-    expect(await screen.findByRole('status')).toHaveTextContent('Connection failed')
+    expect(await screen.findByRole('status')).toHaveTextContent('Failed to save setting')
     expect(screen.getAllByRole('status')).toHaveLength(1)
 
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Dismiss' }))
@@ -449,6 +456,166 @@ describe('App notifications', () => {
     await openHostsPicker(user)
     expect(await screen.findByText('No saved hosts yet')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+describe('Session close races', () => {
+  it('releases a late connect once when the pending tab closes while cancel is waiting', async () => {
+    const fake = await renderApp([
+      makeHost({ name: 'SlowServer', credentialsSaved: true, credentialsPrompted: false })
+    ])
+    const connect = deferred<{ sessionId: string }>()
+    const cancel = deferred<void>()
+    fake.mocks.sessions.connect.mockReturnValue(connect.promise)
+    fake.mocks.sessions.cancelConnect.mockReturnValue(cancel.promise)
+    const user = userEvent.setup()
+
+    await openHostsPicker(user)
+    await user.click(within(hostRow('SlowServer')).getByRole('button', { name: 'Connect' }))
+    const tab = await screen.findByRole('tab', { name: /SlowServer/ })
+    expect(tab).toHaveAttribute('aria-selected', 'true')
+
+    await user.click(screen.getByRole('button', { name: 'Close SlowServer' }))
+    expect(fake.mocks.sessions.cancelConnect).toHaveBeenCalledTimes(1)
+    expect(within(sessionTabBar()).queryByRole('tab')).not.toBeInTheDocument()
+
+    await act(async () => connect.resolve({ sessionId: 'late-pending' }))
+    await waitFor(() => expect(fake.mocks.sessions.disconnect).toHaveBeenCalledWith('late-pending'))
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
+    expect(within(sessionTabBar()).queryByRole('tab')).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Save credentials' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    await act(async () => cancel.resolve())
+    expect(fake.mocks.sessions.cancelConnect).toHaveBeenCalledTimes(1)
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
+    expect(within(sessionTabBar()).queryByRole('tab')).not.toBeInTheDocument()
+  })
+
+  it('releases a late connect result after cancelling from the connecting pane', async () => {
+    const fake = await renderApp([
+      makeHost({ credentialsSaved: false, credentialsPrompted: false })
+    ])
+    const connect = deferred<{ sessionId: string }>()
+    fake.mocks.sessions.connect.mockReturnValue(connect.promise)
+    const user = userEvent.setup()
+
+    await openHostsPicker(user)
+    await user.click(within(hostRow('My server')).getByRole('button', { name: 'Connect' }))
+    await screen.findByRole('heading', { name: 'Password for My server' })
+    await user.type(screen.getByLabelText('Password'), 'pw1')
+    await user.click(within(passwordModal()).getByRole('button', { name: 'Connect' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(await screen.findByRole('status')).toHaveTextContent(/Connecting to My server/)
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(fake.mocks.sessions.cancelConnect).toHaveBeenCalledTimes(1)
+    expect(within(sessionTabBar()).queryByRole('tab')).not.toBeInTheDocument()
+
+    await act(async () => connect.resolve({ sessionId: 'late-cancel' }))
+    await waitFor(() => expect(fake.mocks.sessions.disconnect).toHaveBeenCalledWith('late-cancel'))
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
+    expect(within(sessionTabBar()).queryByRole('tab')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Save credentials' })).not.toBeInTheDocument()
+  })
+
+  it('silences a late connect failure after its pending tab was closed', async () => {
+    const fake = await renderApp([makeHost({ name: 'SlowServer' })])
+    const connect = deferred<{ sessionId: string }>()
+    fake.mocks.sessions.connect.mockReturnValue(connect.promise)
+    const user = userEvent.setup()
+
+    await openHostsPicker(user)
+    await user.click(within(hostRow('SlowServer')).getByRole('button', { name: 'Connect' }))
+    await screen.findByRole('tab', { name: /SlowServer/ })
+    await user.click(screen.getByRole('button', { name: 'Close SlowServer' }))
+
+    await act(async () => connect.reject(backendError('CONNECTION_REFUSED', 'dial refused')))
+    expect(fake.mocks.sessions.disconnect).not.toHaveBeenCalled()
+    expect(within(sessionTabBar()).queryByRole('tab')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByText(/dial refused/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('releases a late reconnect without disconnecting the old session again or stealing selection', async () => {
+    const fake = await renderApp([
+      makeHost({ id: 'h1', name: 'Alpha', host: '10.0.0.1' }),
+      makeHost({ id: 'h2', name: 'Beta', host: '10.0.0.2' })
+    ])
+    const reconnect = deferred<{ sessionId: string }>()
+    const close = deferred<void>()
+    fake.mocks.sessions.connect
+      .mockResolvedValueOnce({ sessionId: 's1' })
+      .mockResolvedValueOnce({ sessionId: 's2' })
+      .mockImplementationOnce(() => reconnect.promise)
+    fake.mocks.sessions.disconnect.mockImplementation((sessionId: string) =>
+      sessionId === 's1' ? close.promise : Promise.resolve()
+    )
+    const user = userEvent.setup()
+
+    await openHostsPicker(user)
+    await user.click(within(hostRow('Alpha')).getByRole('button', { name: 'Connect' }))
+    const alphaTab = await screen.findByRole('tab', { name: /Alpha/ })
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true')
+
+    await openHostsPicker(user)
+    await user.click(within(hostRow('Beta')).getByRole('button', { name: 'Connect' }))
+    const betaTab = await screen.findByRole('tab', { name: /Beta/ })
+    expect(betaTab).toHaveAttribute('aria-selected', 'true')
+
+    await user.click(alphaTab)
+    await act(async () => {
+      emitSessionEvent(fake, 'closed', { sessionId: 's1' })
+    })
+    await user.click(await screen.findByRole('button', { name: 'Reconnect' }))
+    await waitFor(() => expect(fake.mocks.sessions.connect).toHaveBeenCalledTimes(3))
+
+    await user.click(betaTab)
+    expect(betaTab).toHaveAttribute('aria-selected', 'true')
+    await user.click(screen.getByRole('button', { name: 'Close Alpha' }))
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
+    expect(fake.mocks.sessions.disconnect).toHaveBeenNthCalledWith(1, 's1')
+    expect(screen.queryByRole('tab', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(betaTab).toHaveAttribute('aria-selected', 'true')
+
+    await act(async () => reconnect.resolve({ sessionId: 'late-reconnect' }))
+    await waitFor(() =>
+      expect(fake.mocks.sessions.disconnect).toHaveBeenCalledWith('late-reconnect')
+    )
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(2)
+    expect(fake.mocks.sessions.disconnect).not.toHaveBeenCalledWith('s2')
+    expect(screen.queryByRole('tab', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(betaTab).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    await act(async () => close.resolve())
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(2)
+    expect(betaTab).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('releases a late connect result once after app disposal', async () => {
+    const fake = installFakeApi()
+    fake.mocks.hosts.list.mockResolvedValue([makeHost({ name: 'SlowServer' })])
+    fake.mocks.settings.get.mockResolvedValue(defaultSettings())
+    const connect = deferred<{ sessionId: string }>()
+    fake.mocks.sessions.connect.mockReturnValue(connect.promise)
+    const view = renderWithI18n(<App />)
+    const user = userEvent.setup()
+
+    await openHostsPicker(user)
+    await user.click(within(hostRow('SlowServer')).getByRole('button', { name: 'Connect' }))
+    await screen.findByRole('tab', { name: /SlowServer/ })
+    view.unmount()
+
+    await act(async () => connect.resolve({ sessionId: 'late-disposed' }))
+    await waitFor(() =>
+      expect(fake.mocks.sessions.disconnect).toHaveBeenCalledWith('late-disposed')
+    )
+    expect(fake.mocks.sessions.disconnect).toHaveBeenCalledTimes(1)
   })
 })
 

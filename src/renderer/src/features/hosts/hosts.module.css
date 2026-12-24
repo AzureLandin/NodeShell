@@ -6,20 +6,6 @@
   min-height: 0;
 }
 
-.host-list-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.host-list-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text-title);
-}
-
 .host-items {
   list-style: none;
   margin: 0;
@@ -27,18 +13,6 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-}
-
-.host-list-footer {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  height: var(--app-bottom-bar-height);
-  margin-top: 8px;
-  padding: 0 12px;
-  border-top: 1px solid var(--glass-border);
-  background: transparent;
-  box-sizing: border-box;
 }
 
 .host-empty {
@@ -287,9 +261,9 @@
 }
 
 .host-item:global(.is-selected) {
-  border-color: var(--accent-info, #3b82f6);
-  background: rgba(59, 130, 246, 0.08);
-  box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.25);
+  border-color: var(--accent-info);
+  background: var(--bg-selected);
+  box-shadow: inset 0 0 0 1px var(--status-info-border);
 }
 
 .host-item-top {
@@ -346,7 +320,7 @@
 
 .host-item-endpoint {
   font-size: 11.5px;
-  font-family: var(--font-mono, Consolas, 'Cascadia Mono', 'Courier New', monospace);
+  font-family: var(--font-mono);
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;

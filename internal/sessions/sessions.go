@@ -74,8 +74,9 @@ type ConnectResult struct {
 
 // ConnectOptions mirrors ConnectOptions in src/shared/types.ts.
 type ConnectOptions struct {
-	Password      string `json:"password"`
-	AcceptHostKey bool   `json:"acceptHostKey"`
+	Password            string `json:"password"`
+	AcceptHostKey       bool   `json:"acceptHostKey"`
+	ExpectedFingerprint string `json:"expectedFingerprint,omitempty"`
 }
 
 // Error carries the stable code for session-level failures.
@@ -237,15 +238,16 @@ func (m *Manager) connect(ctx context.Context, hostID string, opts ConnectOption
 	}
 
 	sshOpts := sshclient.Options{
-		Host:           host.Host,
-		Port:           host.Port,
-		Username:       host.Username,
-		AuthMethod:     host.AuthMethod,
-		Password:       opts.Password,
-		PrivateKeyPath: host.PrivateKeyPath,
-		AcceptHostKey:  opts.AcceptHostKey,
-		HostKeys:       m.hostKeys,
-		NoShell:        noShell,
+		Host:                host.Host,
+		Port:                host.Port,
+		Username:            host.Username,
+		AuthMethod:          host.AuthMethod,
+		Password:            opts.Password,
+		PrivateKeyPath:      host.PrivateKeyPath,
+		AcceptHostKey:       opts.AcceptHostKey,
+		ExpectedFingerprint: opts.ExpectedFingerprint,
+		HostKeys:            m.hostKeys,
+		NoShell:             noShell,
 	}
 	// Credentials: only an actual keyring hit is used; the persisted
 	// credentialsSaved flag is ignored (a stale flag must never decide the
@@ -287,12 +289,21 @@ func (m *Manager) connect(ctx context.Context, hostID string, opts ConnectOption
 		return ConnectResult{}, err
 	}
 
+	fp := conn.Fingerprint()
+	if opts.ExpectedFingerprint != "" {
+		want := sshclient.NormalizeFingerprint(opts.ExpectedFingerprint)
+		if want == "" || fp != want {
+			_ = conn.Close()
+			return ConnectResult{}, &sshclient.Error{Code: apperror.HostKeyUnknown, Message: "Host key does not match the expected fingerprint", Fingerprint: fp}
+		}
+	}
+
 	// acceptHostKey is remembered only now that the SSH connection AND the
 	// PTY shell succeeded — an auth failure never pollutes the trust store. A
 	// failed remember is an observable connect failure: the accepted key was
 	// not persisted, so the session must not be handed out.
 	if opts.AcceptHostKey {
-		if fp := conn.Fingerprint(); fp != "" {
+		if fp != "" {
 			if err := m.hostKeys.Remember(host.Host, host.Port, fp); err != nil {
 				_ = conn.Close()
 				return ConnectResult{}, err
@@ -422,9 +433,19 @@ func (m *Manager) HostID(sessionID string) (string, bool) {
 // returned client must be Closed by the caller; the SFTP service caches one
 // per session and disposes it when the session ends.
 func (m *Manager) NewSFTPClient(sessionID string) (sshclient.SFTPClient, error) {
+	return m.NewSFTPClientContext(context.Background(), sessionID)
+}
+
+// NewSFTPClientContext opens SFTP without making cancellation close the SSH session.
+func (m *Manager) NewSFTPClientContext(ctx context.Context, sessionID string) (sshclient.SFTPClient, error) {
 	sess := m.get(sessionID)
 	if sess == nil {
 		return nil, &Error{Code: apperror.SessionNotFound, Message: fmt.Sprintf("Session not found: %s", sessionID)}
+	}
+	if p, ok := sess.conn.(interface {
+		NewSFTPClientContext(context.Context) (sshclient.SFTPClient, error)
+	}); ok {
+		return p.NewSFTPClientContext(ctx)
 	}
 	p, ok := sess.conn.(SFTPProvider)
 	if !ok {

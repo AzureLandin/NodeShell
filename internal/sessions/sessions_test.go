@@ -1371,3 +1371,55 @@ func TestManagerExecDetailedFallbackAndErrors(t *testing.T) {
 	}
 	m.DisposeAll()
 }
+
+func TestManagerExpectedFingerprintDefenseInDepth(t *testing.T) {
+	dir := t.TempDir()
+	h, k := hosts.New(dir), knownhosts.New(dir)
+	hostID := addHost(t, h, "lab", "127.0.0.1:22", "user")
+	conn := &fpConn{closed: make(chan struct{})}
+	m := New(Deps{Hosts: h, HostKeys: k, Connector: ConnectorFunc(func(_ context.Context, opts sshclient.Options) (Conn, error) {
+		if opts.ExpectedFingerprint != "SHA256:verified" {
+			t.Fatalf("missing pin: %+v", opts)
+		}
+		return conn, nil
+	})})
+	_, err := m.Connect(context.Background(), hostID, ConnectOptions{AcceptHostKey: true, ExpectedFingerprint: "SHA256:verified"})
+	assertErrorCode(t, err, apperror.HostKeyUnknown)
+	select {
+	case <-conn.closed:
+	default:
+		t.Fatal("wrong-key connection leaked")
+	}
+	check, err := k.Check("127.0.0.1", 22, "fp")
+	if err != nil || check.Status != "unknown" {
+		t.Fatalf("persisted wrong key (%+v): %v", check, err)
+	}
+}
+
+func TestManagerExpectedFingerprintPersistsVerifiedChanges(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	m, h, k := newTestManager(t, t.TempDir(), &recordSink{})
+	hostID := addHost(t, h, "lab", srv.Addr, "user")
+	host, port := splitHostPort(t, srv.Addr)
+	for _, code := range []string{apperror.HostKeyUnknown, apperror.HostKeyChanged} {
+		opts := ConnectOptions{Password: "secret"}
+		attempts := srv.AuthAttempts()
+		_, err := m.ConnectHeadless(context.Background(), hostID, opts)
+		var keyErr *sshclient.Error
+		if !errors.As(err, &keyErr) || keyErr.Code != code || keyErr.Fingerprint != srv.HostKeyFingerprint() || srv.AuthAttempts() != attempts {
+			t.Fatalf("first attempt: %v", err)
+		}
+		opts.AcceptHostKey, opts.ExpectedFingerprint = true, "SHA256:"+keyErr.Fingerprint
+		res, err := m.ConnectHeadless(context.Background(), hostID, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m.Disconnect(res.SessionID)
+		check, err := k.Check(host, port, keyErr.Fingerprint)
+		if err != nil || check.Status != "ok" {
+			t.Fatalf("verified key not remembered: %+v / %v", check, err)
+		}
+		srv.SetHostKey()
+	}
+}

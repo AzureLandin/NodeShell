@@ -19,6 +19,10 @@ const (
 	// DefaultDetailedMaxExecBytes is the default combined stdout+stderr cap for
 	// ExecDetailed (10 MiB).
 	DefaultDetailedMaxExecBytes = 10 * 1024 * 1024
+	// maxPendingExecOpens caps concurrent/stalled exec channel-open attempts per
+	// SSH connection so a peer that stops replying to CHANNEL_OPEN cannot
+	// accumulate unbounded waiter goroutines.
+	maxPendingExecOpens = 64
 )
 
 // ExecOptions configures ExecDetailed.
@@ -129,7 +133,7 @@ func (s *Session) checkExecReady(ctx context.Context) error {
 // responsive to ctx at every blocking step. On cancellation or overflow the
 // exec session is closed to unblock the in-flight Run.
 func (s *Session) runExecSession(ctx context.Context, cfg execRunConfig) (execSessionOutcome, error) {
-	sshSess, err := openExecSession(ctx, s.client)
+	sshSess, err := s.openExecSession(ctx)
 	if err != nil {
 		return execSessionOutcome{}, err
 	}
@@ -262,39 +266,65 @@ func classifyDetailedOutcome(outcome execSessionOutcome) (ExecResult, error) {
 	return res, nil
 }
 
-// openExecSession opens a session channel, staying responsive to ctx: a
-// stalled channel-open can only be aborted by closing the whole connection
-// (which would kill the PTY), so when ctx wins first the result is drained
-// by a cleanup goroutine that closes any session which still resolves — a
-// channel-open confirmed after the timeout never leaks a session channel
-// until the connection closes. The cleanup goroutine and the blocked
-// NewSession share a lifetime: if NewSession never returns, both are
-// released when the connection closes. Exec never waits on them.
-func openExecSession(ctx context.Context, client *ssh.Client) (*ssh.Session, error) {
+// openExecSession acquires a per-connection pending-open slot and opens a
+// session channel while staying responsive to ctx. A stalled CHANNEL_OPEN
+// holds its slot until the peer answers or the SSH connection closes. Once all
+// slots are occupied, headless (NoShell) sessions recycle the wedged
+// connection to release stalled waiters; interactive sessions reject further
+// exec opens without tearing down the user's PTY.
+func (s *Session) openExecSession(ctx context.Context) (*ssh.Session, error) {
 	if ctx.Err() != nil {
+		return nil, codedExecCtxError(ctx)
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, &Error{Code: apperror.Unknown, Message: "Session is closed"}
+	}
+	if s.execSlots == nil {
+		s.execSlots = make(chan struct{}, maxPendingExecOpens)
+	}
+	slots := s.execSlots
+	noShell := s.noShell
+	s.mu.Unlock()
+
+	select {
+	case slots <- struct{}{}:
+		return openExecSession(ctx, s.client, func() { <-slots })
+	default:
+		if noShell {
+			_ = s.Close()
+		}
+		return nil, &Error{Code: apperror.Unknown, Message: "Too many pending exec channels"}
+	}
+}
+
+// openExecSession opens one SSH session channel, staying responsive to ctx.
+// When ctx wins first, the same goroutine closes any late session once
+// NewSession returns and then invokes release to free the pending-open slot.
+func openExecSession(ctx context.Context, client *ssh.Client, release func()) (*ssh.Session, error) {
+	if ctx.Err() != nil {
+		release()
 		return nil, codedExecCtxError(ctx)
 	}
 	type result struct {
 		sess *ssh.Session
 		err  error
 	}
-	ch := make(chan result, 1)
+	ch := make(chan result)
 	go func() {
+		defer release()
 		sess, err := client.NewSession()
-		ch <- result{sess, err}
+		select {
+		case ch <- result{sess, err}:
+		case <-ctx.Done():
+			if sess != nil {
+				_ = sess.Close()
+			}
+		}
 	}()
 	select {
 	case <-ctx.Done():
-		// Drain the in-flight NewSession result in the background: a channel
-		// open confirmed after we already gave up must be closed, never left
-		// to pin a session channel until the connection closes. The drain
-		// reads exactly one result and settles when NewSession returns.
-		go func() {
-			res := <-ch
-			if res.sess != nil {
-				_ = res.sess.Close()
-			}
-		}()
 		return nil, codedExecCtxError(ctx)
 	case res := <-ch:
 		if res.err != nil {

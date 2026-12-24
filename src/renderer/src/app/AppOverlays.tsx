@@ -6,6 +6,8 @@ import { PermissionModal } from '../features/permissions'
 import { ConfirmModal } from '../ui/ConfirmModal'
 import type { useConfirmationQueue } from './use-confirmation-queue'
 
+type SettingsOverlayProps = ComponentProps<typeof SettingsModal>
+
 export function AppOverlays({
   hosts,
   settings,
@@ -14,7 +16,7 @@ export function AppOverlays({
   permission
 }: {
   hosts: ComponentProps<typeof HostPickerModal> | null
-  settings: ComponentProps<typeof SettingsModal> | null
+  settings: SettingsOverlayProps | null
   password: ComponentProps<typeof PasswordModal> | null
   confirmation: ReturnType<typeof useConfirmationQueue>
   permission: (ComponentProps<typeof PermissionModal> & { key: string }) | null

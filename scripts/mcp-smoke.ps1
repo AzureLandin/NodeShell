@@ -23,7 +23,8 @@ try {
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}',
     '{"jsonrpc":"2.0","method":"notifications/initialized"}',
     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-    '{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}'
+    '{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}',
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}'
   )
   # PS 5.1 Set-Content -Encoding utf8 prepends a BOM. Write UTF-8 without BOM.
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -54,29 +55,55 @@ try {
     throw "MCP stderr not empty:`n$err`n--- stdout ---`n$out"
   }
   $responses = @($out -split "`r?`n" | Where-Object { $_ })
-  if ($responses.Count -lt 3) {
-    throw "expected at least 3 responses, got $($responses.Count)`n--- stdout ---`n$out"
+  if ($responses.Count -ne 4) {
+    throw "expected exactly 4 responses, got $($responses.Count)`n--- stdout ---`n$out"
   }
-  # String-match like scripts/mcp-smoke.sh — avoid PS 5.1 ConvertFrom-Json
-  # depth quirks on the tools/list schema payload.
-  $initLine = $null
-  $toolsLine = $null
-  $pingLine = $null
+  $byId = @{}
   foreach ($line in $responses) {
-    if ($line -match '"id"\s*:\s*1\b' -and -not $initLine) { $initLine = $line }
-    if ($line -match '"id"\s*:\s*2\b' -and -not $toolsLine) { $toolsLine = $line }
-    if ($line -match '"id"\s*:\s*3\b' -and -not $pingLine) { $pingLine = $line }
+    try {
+      $msg = $line | ConvertFrom-Json
+    } catch {
+      throw "stdout frame is not valid JSON: $line`n$_"
+    }
+    if ($msg.jsonrpc -ne '2.0') {
+      throw "frame is not JSON-RPC 2.0: $line"
+    }
+    if ($null -ne $msg.error) {
+      throw "frame returned JSON-RPC error: $line"
+    }
+    $idKey = [string]$msg.id
+    if ($byId.ContainsKey($idKey)) {
+      throw "duplicate response id $idKey`n--- stdout ---`n$out"
+    }
+    $byId[$idKey] = $msg
   }
-  if (-not $initLine) { throw "missing initialize response (id=1)`n--- stdout ---`n$out" }
-  if ($initLine -notmatch '"protocolVersion"\s*:\s*"2024-11-05"') {
-    throw "protocol mismatch: $initLine"
+  foreach ($expectedId in @('1', '2', '3', '4')) {
+    if (-not $byId.ContainsKey($expectedId)) {
+      throw "missing response id=$expectedId`n--- stdout ---`n$out"
+    }
   }
-  if (-not $toolsLine) { throw "missing tools/list response (id=2)`n--- stdout ---`n$out" }
-  $toolNames = [regex]::Matches($toolsLine, '"name"\s*:')
-  if ($toolNames.Count -ne 14) {
-    throw "expected 14 tools, got $($toolNames.Count)`n--- tools line ---`n$toolsLine"
+  if ($byId['1'].result.protocolVersion -ne '2024-11-05') {
+    throw "protocol mismatch: $($byId['1'].result.protocolVersion)"
   }
-  if (-not $pingLine) { throw "missing ping response (id=3)`n--- stdout ---`n$out" }
+  $tools = @($byId['2'].result.tools)
+  if ($tools.Count -ne 14) {
+    throw "expected 14 tools, got $($tools.Count)"
+  }
+  $uniqueNames = @($tools | ForEach-Object { $_.name } | Where-Object { $_ } | Select-Object -Unique)
+  if ($uniqueNames.Count -ne 14) {
+    throw "expected 14 unique tool names, got $($uniqueNames.Count)"
+  }
+  if ($null -eq $byId['3'].result) {
+    throw "missing ping result"
+  }
+  $callRes = $byId['4'].result
+  if ($callRes.isError) {
+    throw "list_sessions returned tool error"
+  }
+  $content = @($callRes.content)
+  if ($content.Count -lt 1 -or $content[0].type -ne 'text' -or $content[0].text -ne '[]') {
+    throw "unexpected list_sessions content: $($content | ConvertTo-Json -Compress)"
+  }
   Write-Host 'MCP smoke OK'
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

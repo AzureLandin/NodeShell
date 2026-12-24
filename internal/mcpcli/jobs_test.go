@@ -3,6 +3,7 @@ package mcpcli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"nodeshell/internal/knownhosts"
 	"nodeshell/internal/permission"
 	"nodeshell/internal/sessions"
+	"nodeshell/internal/sshclient"
 	"nodeshell/internal/sshtest"
 )
 
@@ -78,14 +80,8 @@ func TestBuildJobScripts(t *testing.T) {
 	if !strings.Contains(start, `J="$HOME/.nodeshell-mcp-jobs/`+id+`"`) {
 		t.Fatalf("start script missing job dir: %s", start)
 	}
-	if !strings.Contains(start, `-mtime +7`) {
+	if !strings.Contains(start, fmt.Sprintf("-mtime +%d", JobRetentionDays-1)) {
 		t.Fatalf("start script missing retention prune: %s", start)
-	}
-	if !strings.Contains(start, `'echo '\''hi'\''; uname -a'`) {
-		t.Fatalf("start script did not shell-quote command: %s", start)
-	}
-	if !strings.Contains(start, `'/tmp/my dir'`) {
-		t.Fatalf("start script did not shell-quote directory: %s", start)
 	}
 	if !strings.Contains(start, `nohup $S sh -c`) {
 		t.Fatalf("start script missing detached nohup launch: %s", start)
@@ -117,16 +113,8 @@ func TestBuildJobScripts(t *testing.T) {
 		t.Fatalf("offset=128 status script missing maxBytes=1024: %s", offStatus)
 	}
 
-	killScript := buildJobKillScript(id)
-	if !strings.Contains(killScript, `kill -s TERM -- "-$pid"`) || !strings.Contains(killScript, `kill_tree "$pid" TERM`) {
-		t.Fatalf("kill script missing TERM signal: %s", killScript)
-	}
-	if !strings.Contains(killScript, `kill -s KILL -- "-$pid"`) || !strings.Contains(killScript, `touch "$J/killed"`) {
-		t.Fatalf("kill script missing KILL fallback or marker: %s", killScript)
-	}
-
 	listScript := buildJobListScript(15)
-	if !strings.Contains(listScript, `ls -1t "$R"`) || !strings.Contains(listScript, `if [ "$n" -gt 15 ]; then break; fi`) {
+	if !strings.Contains(listScript, `ls -1t "$R"`) || !strings.Contains(listScript, `if [ "$n" -ge 15 ]; then break; fi`) {
 		t.Fatalf("list script missing mtime sort or limit: %s", listScript)
 	}
 }
@@ -402,16 +390,26 @@ func TestJobToolsEndToEndSSH(t *testing.T) {
 		t.Fatalf("job_list missing states:\n%s", listAfter)
 	}
 
-	// Kill job 2 and verify state becomes killed.
-	killOut := callString(t, rt, "job_kill", map[string]any{"sessionId": sid, "jobId": start2.JobID}).(string)
-	if !strings.Contains(killOut, "terminated") && !strings.Contains(killOut, "killed") {
-		t.Fatalf("job_kill output = %q", killOut)
-	}
-	status2Killed := callString(t, rt, "job_status", map[string]any{
-		"sessionId": sid, "jobId": start2.JobID,
-	}).(string)
-	if !strings.Contains(status2Killed, "[state] killed") {
-		t.Fatalf("job 2 status after kill:\n%s", status2Killed)
+	// Without setsid the job's observed tree is signalled, but complete
+	// termination cannot be certified because descendants can detach.
+	jobDir := filepath.Join(remoteHome, ".nodeshell-mcp-jobs", start2.JobID)
+	_, groupErr := os.Stat(filepath.Join(jobDir, "pgid"))
+	killOut, err := rt.JobKill(ctx, sid, start2.JobID)
+	if errors.Is(groupErr, os.ErrNotExist) {
+		if err == nil || !strings.Contains(killOut, "partial termination") {
+			t.Fatalf("job_kill without setsid = %q, %v", killOut, err)
+		}
+		if _, err := os.Stat(filepath.Join(jobDir, "killed")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("partial termination wrote killed marker: %v", err)
+		}
+	} else {
+		if groupErr != nil || err != nil || !strings.Contains(killOut, "terminated") {
+			t.Fatalf("job_kill with isolated group = %q, %v (group: %v)", killOut, err, groupErr)
+		}
+		status := callString(t, rt, "job_status", map[string]any{"sessionId": sid, "jobId": start2.JobID}).(string)
+		if !strings.Contains(status, "[state] killed") {
+			t.Fatalf("job status after kill = %q", status)
+		}
 	}
 
 	// Also ensure PID file was numeric.
@@ -423,4 +421,324 @@ func TestJobToolsEndToEndSSH(t *testing.T) {
 		t.Fatalf("pid file not numeric: %q", pidBytes)
 	}
 	_ = ctx
+}
+
+func TestJobStartRequiresValidReceiptAndReturnsIDOnCancellation(t *testing.T) {
+	m := &jobReceiptManager{fakeManager: newFakeManager()}
+	rt := newTestRuntime(2, time.Minute, m, nil, nil)
+	sid := connectOK(t, rt, "h1")
+	for _, test := range []struct {
+		name, receipt string
+		code          int
+		ok            bool
+	}{
+		{"valid", "started ID (pid 423)", 0, true},
+		{"no receipt", "nothing started", 0, false},
+		{"unrelated ID", "started job-abcdef-0000 (pid 423)", 0, false},
+		{"zero PID", "started ID (pid 0)", 0, false},
+		{"malformed PID", "started ID (pid 42x)", 0, false},
+		{"non-zero exit", "started ID (pid 423)", 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m.run = func(_ context.Context, id string) (sshclient.ExecResult, error) {
+				return sshclient.ExecResult{Stdout: strings.ReplaceAll(test.receipt, "ID", id), HasExitCode: true, ExitCode: test.code}, nil
+			}
+			got, err := rt.JobStart(context.Background(), sid, "true", "")
+			if got.OK != test.ok || (err == nil) != test.ok || (got.OK && !jobIDPattern.MatchString(got.JobID)) {
+				t.Fatalf("JobStart = %+v, %v", got, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var launched string
+	m.run = func(_ context.Context, id string) (sshclient.ExecResult, error) {
+		launched = id
+		cancel()
+		return sshclient.ExecResult{}, context.Canceled
+	}
+	got, err := rt.JobStart(ctx, sid, "true", "")
+	assertErrorCode(t, err, apperror.Cancelled)
+	if got.OK || !jobIDPattern.MatchString(launched) || !strings.Contains(err.Error(), launched) || !strings.Contains(err.Error(), "job_status or job_list") {
+		t.Fatalf("cancelled JobStart = %+v, %v, launched ID %s", got, err, launched)
+	}
+	m.run = func(_ context.Context, id string) (sshclient.ExecResult, error) {
+		launched = id
+		return sshclient.ExecResult{}, &Error{Code: apperror.Timeout, Message: "remote exec timed out"}
+	}
+	got, err = rt.JobStart(context.Background(), sid, "true", "")
+	assertErrorCode(t, err, apperror.Timeout)
+	if got.OK || !strings.Contains(err.Error(), launched) {
+		t.Fatalf("timed out JobStart = %+v, %v, launched ID %s", got, err, launched)
+	}
+}
+
+type jobReceiptManager struct {
+	*fakeManager
+	run func(context.Context, string) (sshclient.ExecResult, error)
+}
+
+func (m *jobReceiptManager) ExecDetailed(_ string, ctx context.Context, command string, _ sshclient.ExecOptions) (sshclient.ExecResult, error) {
+	var id string
+	// The validation helper's regex is present in the script too. Read the
+	// generated ID after the job directory path, where it is used literally.
+	if _, suffix, ok := strings.Cut(command, JobRoot+"/job-"); ok {
+		id, _, _ = strings.Cut("job-"+suffix, `"`)
+	}
+	return m.run(ctx, id)
+}
+
+func jobShell(home, script string) *exec.Cmd {
+	cmd := exec.Command("/bin/sh", "-c", "umask 000\n"+script)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	return cmd
+}
+
+func TestJobScriptsConfirmStartupAndCapPrivateLogs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, ".nodeshell-mcp-jobs")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := generateJobID()
+	dir := filepath.Join(root, id)
+	command := `printf '%s\n' "quoted 'message'"; head -c 54525952 /dev/zero`
+	script := buildJobStartScript(id, command, "")
+	out, err := jobShell(home, script).CombinedOutput()
+	if err != nil || !strings.HasPrefix(string(out), "started "+id+" (pid ") {
+		t.Fatalf("job_start = %q, %v", out, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if got, _ := os.ReadFile(filepath.Join(dir, "exit")); strings.TrimSpace(string(got)) == "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job did not finish writing output")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "cmd")); err != nil || string(got) != command+"\n" {
+		t.Fatalf("command file = %q, %v", got, err)
+	}
+	for _, path := range []string{root, dir, filepath.Join(dir, "cmd"), filepath.Join(dir, "started"), filepath.Join(dir, "startup"), filepath.Join(dir, "pid"), filepath.Join(dir, "out"), filepath.Join(dir, "exit")} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := os.FileMode(0o600)
+		if fi.IsDir() {
+			want = 0o700
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s permissions = %o, want %o", path, fi.Mode().Perm(), want)
+		}
+		if fi.Name() == "out" && fi.Size() != MaxJobLogBytes {
+			t.Errorf("job log size = %d, want %d", fi.Size(), MaxJobLogBytes)
+		}
+	}
+	if out, err := jobShell(home, script).CombinedOutput(); err == nil || strings.HasPrefix(string(out), "started ") {
+		t.Fatalf("duplicate start = %q, %v", out, err)
+	}
+
+	invalid := generateJobID()
+	marker := filepath.Join(home, "unexpected")
+	badStart := buildJobStartScript(invalid, "touch "+shellQuote(marker), filepath.Join(home, "missing dir"))
+	if out, err := jobShell(home, badStart).CombinedOutput(); err == nil || !strings.Contains(string(out), "did not report a valid pid") {
+		t.Fatalf("failed start = %q, %v", out, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command ran despite startup failure: %v", err)
+	}
+}
+
+func TestJobListPrunesOldAndExcessHistory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, ".nodeshell-mcp-jobs")
+	create := func(id, marker string, stamp time.Time) string {
+		t.Helper()
+		dir := filepath.Join(root, id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{marker, "started"} {
+			if name == "" {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte("0\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chtimes(dir, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	now := time.Now()
+	expired := now.Add(-time.Duration(JobRetentionDays)*24*time.Hour - time.Hour)
+	oldLost := create("job-expire-0000", "", expired)
+	oldExit := create("job-expire-0001", "exit", expired)
+	oldKilled := create("job-expire-0002", "killed", expired)
+	active := create("job-expire-0003", "", expired)
+	cmd := exec.Command("/bin/sh", "-c", "read line", active)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = in.Close(); _ = cmd.Wait() })
+	if err := os.WriteFile(filepath.Join(active, "pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(active, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	for i := range MaxRetainedJobs + 1 {
+		create(fmt.Sprintf("job-recent-%04x", i), "exit", now.Add(time.Duration(i-MaxRetainedJobs)*time.Minute))
+	}
+	freshest := "job-recent-" + fmt.Sprintf("%04x", MaxRetainedJobs)
+	if output, err := jobShell(home, buildJobListScript(1)).CombinedOutput(); err != nil || !strings.HasPrefix(string(output), freshest) {
+		t.Fatalf("pruning job_list = %q, %v", output, err)
+	}
+	for _, dir := range []string{oldLost, oldExit, oldKilled, filepath.Join(root, "job-recent-0000")} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("job not pruned: %s: %v", dir, err)
+		}
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("pruned an active job: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(root, "job-*"))
+	if err != nil || len(matches) != MaxRetainedJobs+1 {
+		t.Fatalf("retained %d jobs, want %d including one active: %v", len(matches), MaxRetainedJobs+1, err)
+	}
+}
+
+func TestJobStartEnforcesQuotaAcrossConcurrentStarts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, ".nodeshell-mcp-jobs")
+	for i := range MaxActiveJobs - 1 {
+		dir := filepath.Join(root, fmt.Sprintf("job-active-%04x", i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", "read line", dir)
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = in.Close(); _ = cmd.Wait() })
+		if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type receipt struct {
+		id, text string
+		err      error
+	}
+	results := make(chan receipt, 2)
+	release := make(chan struct{})
+	for _, id := range []string{"job-startq-0001", "job-startq-0002"} {
+		go func() {
+			<-release
+			out, err := jobShell(home, buildJobStartScript(id, "sleep 30", "")).CombinedOutput()
+			results <- receipt{id: id, text: string(out), err: err}
+		}()
+	}
+	close(release)
+	accepted, rejected := 0, 0
+	for range 2 {
+		result := <-results
+		switch {
+		case result.err == nil && strings.HasPrefix(result.text, "started "+result.id):
+			accepted++
+			t.Cleanup(func() { _, _ = jobShell(home, buildJobKillScript(result.id)).CombinedOutput() })
+		case result.err != nil && strings.Contains(result.text, "active job limit"):
+			rejected++
+		default:
+			t.Errorf("unexpected job receipt: %+v", result)
+		}
+	}
+	if accepted != 1 || rejected != 1 {
+		t.Fatalf("accepted=%d rejected=%d", accepted, rejected)
+	}
+}
+
+func TestJobKillEscalatesForSurvivingGroupAfterWrapperExits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+	home := t.TempDir()
+	path := os.Getenv("PATH")
+	if _, err := exec.LookPath("setsid"); err != nil {
+		perl, err := exec.LookPath("perl")
+		if err != nil {
+			t.Skip("requires setsid or Perl POSIX::setsid")
+		}
+		bin := t.TempDir()
+		launcher := "#!/bin/sh\nexec " + shellQuote(perl) + ` -MPOSIX=setsid -e 'setsid() >= 0 or die $!; exec @ARGV or die $!' -- "$@"` + "\n"
+		if err := os.WriteFile(filepath.Join(bin, "setsid"), []byte(launcher), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path = bin + string(os.PathListSeparator) + path
+	}
+	id := generateJobID()
+	dir := filepath.Join(home, ".nodeshell-mcp-jobs", id)
+	ready := filepath.Join(home, "ready")
+	// The command and its children ignore TERM, but the wrapper does not.
+	command := "trap '' TERM\nprintf ready > " + shellQuote(ready) + "\nwhile :; do sleep 1; done"
+	start := jobShell(home, buildJobStartScript(id, command, ""))
+	start.Env = append(start.Env, "PATH="+path)
+	if out, err := start.CombinedOutput(); err != nil {
+		t.Fatalf("job_start = %q, %v", out, err)
+	}
+	group, err := os.ReadFile(filepath.Join(dir, "pgid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup := jobShell(home, `kill -KILL -- "-$1" 2>/dev/null || kill -KILL "-$1" 2>/dev/null || :`)
+		cleanup.Args = append(cleanup.Args, "_", strings.TrimSpace(string(group)))
+		_ = cleanup.Run()
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("command never became ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	kill := jobShell(home, buildJobKillScript(id))
+	if out, err := kill.CombinedOutput(); err != nil || !strings.Contains(string(out), "SIGKILL after 5s") {
+		t.Fatalf("job_kill = %q, %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "killed")); err != nil {
+		t.Fatalf("missing killed marker: %v", err)
+	}
+	check := jobShell(home, jobStateFn+"\n"+`pgid="$1"; ! job_group_alive`)
+	check.Args = append(check.Args, "_", strings.TrimSpace(string(group)))
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("job group survived: %q, %v", out, err)
+	}
 }

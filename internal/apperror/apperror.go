@@ -90,11 +90,18 @@ func Format(err error) any {
 	if err == nil {
 		return "NODESHELL_ERR:" + Unknown + ":Unknown error"
 	}
+	return "NODESHELL_ERR:" + SafeCode(err) + ":" + err.Error()
+}
+
+// SafeCode returns err's machine-readable code when it is in the frontend
+// whitelist, or Unknown for nil, uncoded, or unrecognised errors. It never
+// returns raw error text.
+func SafeCode(err error) string {
 	code := CodeOf(err)
 	if !knownCode(code) {
-		code = Unknown
+		return Unknown
 	}
-	return "NODESHELL_ERR:" + code + ":" + err.Error()
+	return code
 }
 
 // knownCode reports whether code is in the frontend-recognised whitelist.

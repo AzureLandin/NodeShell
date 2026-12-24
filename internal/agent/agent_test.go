@@ -1883,3 +1883,19 @@ func TestRuneSafeTruncationPreservesValidUTF8(t *testing.T) {
 		t.Fatalf("capResult missing truncation marker: %q", capped)
 	}
 }
+
+func TestInvokeToolPreservesCommandExitOutput(t *testing.T) {
+	for _, tc := range []struct {
+		code   int
+		output string
+	}{
+		{2, "partial out\n[stderr]\ndetail\n[exit code] 2"},
+		{1, "[exit code] 1"},
+	} {
+		svc := New(Deps{Tools: &fakeTools{err: &mcpcli.CommandExitError{ExitCode: tc.code, Output: tc.output}}})
+		text, summary, ok := svc.invokeTool(context.Background(), "session", "host", toolBash, `{"command":"false"}`)
+		if ok || text != tc.output || summary != "false" {
+			t.Fatalf("invokeTool = (%q, %q, %t), want failed call with %q", text, summary, ok, tc.output)
+		}
+	}
+}

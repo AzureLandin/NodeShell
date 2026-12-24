@@ -2,12 +2,7 @@ import styles from './settings.module.css'
 import { bindStyles } from '../../ui/class-names'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type {
-  LanguageCode,
-  McpPermissionMode,
-  PermissionPolicy,
-  ThemePreference
-} from '../../../../shared/types'
+import type { AppSettings } from '../../../../shared/types'
 import { IconButton } from '../../ui/icon-button'
 import { ModalShell, useModalClose } from '../../ui/ModalShell'
 import { AgentRuntimeSettingsSection } from './sections/AgentRuntimeSettingsSection'
@@ -17,53 +12,38 @@ import { McpSettingsSection } from './sections/McpSettingsSection'
 
 const classes = bindStyles(styles)
 
+/** Non-sensitive preferences owned by useAppSettings; grouped to avoid prop drilling. */
+type SettingsValues = Required<
+  Pick<
+    AppSettings,
+    | 'language'
+    | 'themePreference'
+    | 'terminalFontFamily'
+    | 'terminalFontSize'
+    | 'mcpIdleTimeoutMinutes'
+    | 'mcpMaxSessions'
+    | 'mcpPermissionMode'
+    | 'permissionPolicy'
+  >
+>
+
+type SettingKey = keyof SettingsValues
+
 interface SettingsModalProps {
-  language: LanguageCode
-  themePreference: ThemePreference
-  terminalFontFamily: string
-  terminalFontSize: number
-  mcpIdleTimeoutMinutes: number
-  mcpMaxSessions: number
-  mcpPermissionMode: McpPermissionMode
-  permissionPolicy: PermissionPolicy
-  onLanguageChange: (language: LanguageCode) => void
-  onThemePreferenceChange: (theme: ThemePreference) => void
-  onTerminalFontFamilyChange: (family: string) => void
-  onTerminalFontSizeChange: (size: number) => void
-  onMcpIdleTimeoutMinutesChange: (minutes: number) => void
-  onMcpMaxSessionsChange: (max: number) => void
-  onMcpPermissionModeChange: (mode: McpPermissionMode) => void
-  onPermissionPolicyChange: (policy: PermissionPolicy) => void
+  values: SettingsValues
+  onChange: <K extends SettingKey>(key: K, value: SettingsValues[K]) => void
   onClose: () => void
 }
 
 type SettingsPage = 'index' | 'general' | 'agent' | 'mcp'
 
 function SettingsModalBody({
-  language,
-  themePreference,
-  terminalFontFamily,
-  terminalFontSize,
-  mcpIdleTimeoutMinutes,
-  mcpMaxSessions,
-  mcpPermissionMode,
-  permissionPolicy,
-  onLanguageChange,
-  onThemePreferenceChange,
-  onTerminalFontFamilyChange,
-  onTerminalFontSizeChange,
-  onMcpIdleTimeoutMinutesChange,
-  onMcpMaxSessionsChange,
-  onMcpPermissionModeChange,
-  onPermissionPolicyChange
+  values,
+  onChange
 }: Omit<SettingsModalProps, 'onClose'>): React.JSX.Element {
   const { t } = useTranslation()
   const requestClose = useModalClose()
   const [page, setPage] = useState<SettingsPage>('index')
-
-  const navigate = (next: SettingsPage): void => {
-    if (next !== page) setPage(next)
-  }
 
   const title =
     page === 'general'
@@ -82,7 +62,7 @@ function SettingsModalBody({
             type="button"
             className={classes('settings-modal-back')}
             aria-label={t('settings.back')}
-            onClick={() => navigate('index')}
+            onClick={() => setPage('index')}
           >
             <svg
               className={classes('settings-modal-back-icon')}
@@ -119,7 +99,7 @@ function SettingsModalBody({
             type="button"
             className={classes('settings-nav-row')}
             aria-label={t('settings.navGeneral')}
-            onClick={() => navigate('general')}
+            onClick={() => setPage('general')}
           >
             <span className={classes('settings-nav-copy')}>
               <span className={classes('settings-nav-title')}>{t('settings.navGeneral')}</span>
@@ -131,7 +111,7 @@ function SettingsModalBody({
             type="button"
             className={classes('settings-nav-row')}
             aria-label={t('settings.navAgent')}
-            onClick={() => navigate('agent')}
+            onClick={() => setPage('agent')}
           >
             <span className={classes('settings-nav-copy')}>
               <span className={classes('settings-nav-title')}>{t('settings.navAgent')}</span>
@@ -143,7 +123,7 @@ function SettingsModalBody({
             type="button"
             className={classes('settings-nav-row')}
             aria-label={t('settings.navMcp')}
-            onClick={() => navigate('mcp')}
+            onClick={() => setPage('mcp')}
           >
             <span className={classes('settings-nav-copy')}>
               <span className={classes('settings-nav-title')}>{t('settings.navMcp')}</span>
@@ -154,16 +134,16 @@ function SettingsModalBody({
         </nav>
       ) : page === 'general' ? (
         <GeneralSettingsSection
-          language={language}
-          themePreference={themePreference}
-          terminalFontFamily={terminalFontFamily}
-          terminalFontSize={terminalFontSize}
-          permissionPolicy={permissionPolicy}
-          onLanguageChange={onLanguageChange}
-          onThemePreferenceChange={onThemePreferenceChange}
-          onTerminalFontFamilyChange={onTerminalFontFamilyChange}
-          onTerminalFontSizeChange={onTerminalFontSizeChange}
-          onPermissionPolicyChange={onPermissionPolicyChange}
+          language={values.language}
+          themePreference={values.themePreference}
+          terminalFontFamily={values.terminalFontFamily}
+          terminalFontSize={values.terminalFontSize}
+          permissionPolicy={values.permissionPolicy}
+          onLanguageChange={(language) => onChange('language', language)}
+          onThemePreferenceChange={(theme) => onChange('themePreference', theme)}
+          onTerminalFontFamilyChange={(family) => onChange('terminalFontFamily', family)}
+          onTerminalFontSizeChange={(size) => onChange('terminalFontSize', size)}
+          onPermissionPolicyChange={(policy) => onChange('permissionPolicy', policy)}
         />
       ) : page === 'agent' ? (
         <div className={classes('settings-page')}>
@@ -172,12 +152,12 @@ function SettingsModalBody({
         </div>
       ) : (
         <McpSettingsSection
-          mcpIdleTimeoutMinutes={mcpIdleTimeoutMinutes}
-          mcpMaxSessions={mcpMaxSessions}
-          mcpPermissionMode={mcpPermissionMode}
-          onMcpIdleTimeoutMinutesChange={onMcpIdleTimeoutMinutesChange}
-          onMcpMaxSessionsChange={onMcpMaxSessionsChange}
-          onMcpPermissionModeChange={onMcpPermissionModeChange}
+          mcpIdleTimeoutMinutes={values.mcpIdleTimeoutMinutes}
+          mcpMaxSessions={values.mcpMaxSessions}
+          mcpPermissionMode={values.mcpPermissionMode}
+          onMcpIdleTimeoutMinutesChange={(minutes) => onChange('mcpIdleTimeoutMinutes', minutes)}
+          onMcpMaxSessionsChange={(max) => onChange('mcpMaxSessions', max)}
+          onMcpPermissionModeChange={(mode) => onChange('mcpPermissionMode', mode)}
         />
       )}
     </div>

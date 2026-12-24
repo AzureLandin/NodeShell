@@ -57,7 +57,7 @@ describe('application settings ownership', () => {
     await act(async () => failure.reject(new Error('write denied')))
     expect(result.current.values.themePreference).toBe('light')
     expect(document.documentElement.dataset.theme).toBe('light')
-    expect(screen.getByRole('status')).toHaveTextContent('Connection failed')
+    expect(screen.getByRole('status')).toHaveTextContent('Failed to save setting')
   })
 
   it('serializes changes to a preference without letting an earlier save replace the latest UI', async () => {

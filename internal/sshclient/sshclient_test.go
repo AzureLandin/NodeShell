@@ -1652,3 +1652,219 @@ func TestExecDetailedTimeoutAndCancel(t *testing.T) {
 	}
 	waitForGoroutines(t, before, 3*time.Second)
 }
+
+func TestExpectedFingerprintBeforeAuthentication(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	keys := newMemoryHostKeys()
+	opts := baseOptions(t, srv, keys)
+	opts.Password, opts.NoShell = "secret", true
+	fp := srv.HostKeyFingerprint()
+	for _, tc := range []struct{ want, code string }{
+		{" ", apperror.HostKeyUnknown}, {"sHa256:   ", apperror.HostKeyUnknown},
+		{"x" + fp, apperror.HostKeyUnknown},
+	} {
+		opts.AcceptHostKey, opts.ExpectedFingerprint = true, tc.want
+		_, err := Connect(context.Background(), opts)
+		var keyErr *Error
+		if !errors.As(err, &keyErr) || keyErr.Code != tc.code || keyErr.Fingerprint != fp || srv.AuthAttempts() != 0 {
+			t.Fatalf("unexpected rejection %v; auth=%d", err, srv.AuthAttempts())
+		}
+	}
+	// A matching pin must not approve an unknown key by itself.
+	opts.AcceptHostKey, opts.ExpectedFingerprint = false, fp
+	_, err := Connect(context.Background(), opts)
+	if apperror.CodeOf(err) != apperror.HostKeyUnknown || srv.AuthAttempts() != 0 {
+		t.Fatalf("pin alone trusted key: %v", err)
+	}
+	opts.AcceptHostKey, opts.ExpectedFingerprint = true, "  sHa256:"+fp+"  "
+	conn, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	keys.seed(opts.Host, opts.Port, fp)
+	attempts := srv.AuthAttempts()
+	opts.ExpectedFingerprint = "x" + fp
+	if _, err := Connect(context.Background(), opts); apperror.CodeOf(err) != apperror.HostKeyUnknown || srv.AuthAttempts() != attempts {
+		t.Fatalf("trusted key bypassed pin: %v", err)
+	}
+	opts.ExpectedFingerprint = fp
+	srv.SetHostKey()
+	_, err = Connect(context.Background(), opts)
+	var changed *Error
+	if !errors.As(err, &changed) || changed.Code != apperror.HostKeyChanged || changed.Previous != fp || changed.Fingerprint != srv.HostKeyFingerprint() || srv.AuthAttempts() != attempts {
+		t.Fatalf("rotated key rejection: %+v, auth=%d", changed, srv.AuthAttempts())
+	}
+}
+
+func TestSFTPCancelUnansweredChannelOpen(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	srv.SetStallSessionOpen(true)
+	opts := baseOptions(t, srv, newMemoryHostKeys())
+	opts.NoShell, opts.AcceptHostKey, opts.Password = true, true, "secret"
+	client, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := client.NewSFTPClientContext(ctx); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SFTP open did not cancel")
+	}
+	// A peer that never responds cannot be reclaimed before closing SSH.
+	// Closing SSH releases the bounded pending slot with no late leak.
+	_ = client.Close()
+	deadline := time.After(time.Second)
+	for len(client.sftpSlots) > 0 {
+		select {
+		case <-deadline:
+			t.Fatal("late SSH open did not release its slot")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestSFTPConcurrentCloseWithOpenPeerOutput(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	peerDone := make(chan struct{})
+	srv.SetOnShell(func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		defer close(peerDone)
+		if req, ok := <-reqs; !ok || req.Type != "subsystem" {
+			return
+		} else {
+			_ = req.Reply(true, nil)
+		}
+		var init [9]byte
+		if _, err := io.ReadFull(ch, init[:]); err != nil {
+			return
+		}
+		if _, err := ch.Write([]byte{0, 0, 0, 5, 2, 0, 0, 0, 3}); err != nil {
+			return
+		}
+		// Keep stdout open; the client must close the channel itself.
+		_, _ = io.Copy(io.Discard, ch)
+	})
+	opts := baseOptions(t, srv, newMemoryHostKeys())
+	opts.NoShell, opts.AcceptHostKey, opts.Password = true, true, "secret"
+	conn, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	sftp, err := conn.NewSFTPClientContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- sftp.Close() }()
+	}
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("SFTP Close blocked")
+		}
+	}
+	select {
+	case <-peerDone:
+	case <-time.After(time.Second):
+		t.Fatal("remote channel never closed")
+	}
+}
+
+func TestExecPendingOpenCapRecyclesNoShellSession(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	srv.SetStallSessionOpen(true)
+	opts := baseOptions(t, srv, newMemoryHostKeys())
+	opts.NoShell, opts.AcceptHostKey, opts.Password = true, true, "secret"
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	sess.mu.Lock()
+	sess.execSlots = make(chan struct{}, 2)
+	sess.mu.Unlock()
+
+	for range 2 {
+		_, err := sess.Exec(context.Background(), "echo hi", 30*time.Millisecond)
+		assertErrorCode(t, err, apperror.Timeout)
+	}
+
+	_, err = sess.Exec(context.Background(), "echo overflow", 500*time.Millisecond)
+	assertErrorCode(t, err, apperror.Unknown)
+	if !strings.Contains(err.Error(), "Too many pending exec channels") {
+		t.Fatalf("err = %q, want pending-channel cap error", err)
+	}
+
+	// Headless session must have recycled itself so stalled NewSession waiters
+	// unblock and release all slots.
+	waitForCond(t, 2*time.Second, "headless session closed and exec slots drained", func() bool {
+		sess.mu.Lock()
+		closed := sess.closed
+		pending := len(sess.execSlots)
+		sess.mu.Unlock()
+		return closed && pending == 0
+	})
+}
+
+func TestExecPendingOpenCapPreservesInteractiveSession(t *testing.T) {
+	srv := sshtest.New(t)
+	srv.SetPasswordOK(func(_, pass string) bool { return pass == "secret" })
+	opts := baseOptions(t, srv, newMemoryHostKeys())
+	opts.AcceptHostKey, opts.Password = true, "secret"
+	sess, err := Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	srv.SetSessionOpenDelay(2 * time.Second)
+	sess.mu.Lock()
+	sess.execSlots = make(chan struct{}, 2)
+	sess.mu.Unlock()
+
+	for range 2 {
+		_, err := sess.Exec(context.Background(), "echo hi", 30*time.Millisecond)
+		assertErrorCode(t, err, apperror.Timeout)
+	}
+
+	_, err = sess.Exec(context.Background(), "echo overflow", 500*time.Millisecond)
+	assertErrorCode(t, err, apperror.Unknown)
+	if !strings.Contains(err.Error(), "Too many pending exec channels") {
+		t.Fatalf("err = %q, want pending-channel cap error", err)
+	}
+
+	sess.mu.Lock()
+	closed := sess.closed
+	sess.mu.Unlock()
+	if closed {
+		t.Fatal("interactive session must not be closed when exec open cap is reached")
+	}
+
+	_ = sess.Close()
+	waitForCond(t, 2*time.Second, "exec slots drained after session close", func() bool {
+		sess.mu.Lock()
+		pending := len(sess.execSlots)
+		sess.mu.Unlock()
+		return pending == 0
+	})
+}

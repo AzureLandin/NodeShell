@@ -68,7 +68,7 @@ export type AgentThinkingStrength = 'auto' | 'low' | 'medium' | 'high'
 /** Whether the agent runtime may compact its own history. */
 export type AgentContextCompression = 'off' | 'auto'
 
-export interface AgentProvider {
+interface AgentProvider {
   id: string
   name: string
   baseUrl: string
@@ -131,7 +131,7 @@ export interface SessionErrorEvent {
   error: AppError
 }
 
-export interface MonitorProcess {
+interface MonitorProcess {
   memBytes: number
   cpuPercent: number
   command: string
@@ -168,7 +168,7 @@ export interface SftpTransferProgressEvent {
   done: boolean
 }
 
-export type TransferDirection = 'upload' | 'download'
+type TransferDirection = 'upload' | 'download'
 export type TransferState =
   'queued' | 'running' | 'finalizing' | 'succeeded' | 'failed' | 'cancelled'
 
@@ -221,7 +221,7 @@ export type PermissionPolicy = 'ask' | 'allow' | 'deny'
 
 export type PermissionDecision = 'deny' | 'allow' | 'allow-session'
 
-export type PermissionSource = 'agent' | 'mcp'
+type PermissionSource = 'agent' | 'mcp'
 
 /** One in-app permission prompt. Summary is a command or path, never file contents. */
 export interface PermissionAskEvent {
@@ -452,72 +452,18 @@ export interface McpRegistrationResult {
   message: string
 }
 
+/** Event names subscribed to through the Wails runtime in api/adapter.ts. */
 export const IPC = {
-  hostsList: 'hosts:list',
-  hostsCreate: 'hosts:create',
-  hostsUpdate: 'hosts:update',
-  hostsRemove: 'hosts:remove',
-  sessionsConnect: 'sessions:connect',
-  sessionsWrite: 'sessions:write',
-  sessionsResize: 'sessions:resize',
-  sessionsDisconnect: 'sessions:disconnect',
-  sessionsCancelConnect: 'sessions:cancelConnect',
   sessionData: 'session:data',
   sessionClosed: 'session:closed',
   sessionError: 'session:error',
-  settingsGet: 'settings:get',
-  settingsSet: 'settings:set',
-  credentialsIsAvailable: 'credentials:isAvailable',
-  credentialsSave: 'credentials:save',
-  credentialsClear: 'credentials:clear',
-  credentialsMarkPrompted: 'credentials:markPrompted',
-  sftpList: 'sftp:list',
-  sftpCwd: 'sftp:cwd',
-  sftpChdir: 'sftp:chdir',
-  sftpMkdir: 'sftp:mkdir',
-  sftpRename: 'sftp:rename',
-  sftpRemove: 'sftp:remove',
-  sftpUpload: 'sftp:upload',
-  sftpUploadPaths: 'sftp:uploadPaths',
-  sftpDownload: 'sftp:download',
-  sftpReadText: 'sftp:readText',
-  sftpWriteText: 'sftp:writeText',
   sftpTransferProgress: 'sftp:transferProgress',
   transferTask: 'transfer:task',
-  transferGetTasks: 'transfer:getTasks',
-  transferEnqueueUpload: 'transfer:enqueueUpload',
-  transferEnqueueDownload: 'transfer:enqueueDownload',
-  transferChooseUploadFiles: 'transfer:chooseUploadFiles',
-  transferChooseDownloadTarget: 'transfer:chooseDownloadTarget',
-  transferCancel: 'transfer:cancel',
-  transferRetry: 'transfer:retry',
-  transferClear: 'transfer:clear',
-  transferClearCompleted: 'transfer:clearCompleted',
-  monitorSetActive: 'monitor:setActive',
   monitorUpdate: 'monitor:update',
-  tunnelsDiscover: 'tunnels:discover',
-  tunnelsStart: 'tunnels:start',
-  tunnelsStop: 'tunnels:stop',
-  tunnelsList: 'tunnels:list',
-  agentStatus: 'agent:status',
-  agentPrompt: 'agent:prompt',
-  agentAbort: 'agent:abort',
-  agentClear: 'agent:clear',
   agentDelta: 'agent:delta',
   agentTool: 'agent:tool',
   agentDone: 'agent:done',
   agentError: 'agent:error',
   permissionAsk: 'permission:ask',
-  permissionClosed: 'permission:closed',
-  permissionDecide: 'permission:decide',
-  fontsList: 'fonts:list',
-  appGetVersion: 'app:getVersion',
-  appOpenExternal: 'app:openExternal',
-  mcpRegistrationStatus: 'mcpRegistration:status',
-  mcpRegistrationRegister: 'mcpRegistration:register',
-  mcpRegistrationClipboard: 'mcpRegistration:clipboardSnippet',
-  mcpRegistrationManualConfig: 'mcpRegistration:manualConfig',
-  dialogOpenPrivateKey: 'dialog:openPrivateKey',
-  dialogOpenUploadFiles: 'dialog:openUploadFiles',
-  dialogSaveDownload: 'dialog:saveDownload'
+  permissionClosed: 'permission:closed'
 } as const

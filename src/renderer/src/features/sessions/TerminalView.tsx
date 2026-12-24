@@ -10,22 +10,12 @@ import type { ResolvedTheme } from '../../../../shared/types'
 import { TerminalContextMenu } from './TerminalContextMenu'
 import { buildTerminalFontStack, clampTerminalFontSize, getTerminalTheme } from './terminal-theme'
 import { MAX_WRITE_CHARS_PER_FRAME, takeWriteChunk } from './terminal-output'
+import { useTerminalResize } from './useTerminalResize'
 
 const classes = bindStyles(styles)
 
 /** Cap scrollback so the active terminal stays bounded in memory. */
 const TERMINAL_SCROLLBACK = 1000
-
-/** Debounce window for layout changes (window resize, sidebar / SFTP animations). */
-const RESIZE_DEBOUNCE_MS = 120
-
-/** Automatic retry delay after an IPC resize failure. */
-const RESIZE_RETRY_DELAY_MS = 500
-
-interface TerminalSize {
-  cols: number
-  rows: number
-}
 
 export interface TerminalMetrics {
   flushCount: number
@@ -123,16 +113,19 @@ export function TerminalView({
   const visibleRef = useRef(visible)
   const disposedRef = useRef(false)
 
-  // Remote resize state machine: deduplication, queueing, and failure retry
-  const desiredSizeRef = useRef<TerminalSize | null>(null)
-  const acknowledgedSizeRef = useRef<TerminalSize | null>(null)
-  const inFlightSizeRef = useRef<TerminalSize | null>(null)
-  const fitTimerRef = useRef<number | null>(null)
-  const retryTimerRef = useRef<number | null>(null)
-
   // Lightweight performance & backlog telemetry. Always counted; published
   // only when tests/diagnostics set window.__TERMINAL_METRICS__.
   const metricsRef = useRef<TerminalMetrics>(emptyMetrics())
+
+  const { scheduleFit, observeContainer, cancelTimers, dispose } = useTerminalResize({
+    sessionId,
+    visibleRef,
+    termRef,
+    fitRef,
+    disposedRef,
+    metricsRef,
+    publishMetrics
+  })
 
   const [menu, setMenu] = useState<{ x: number; y: number; canCopy: boolean } | null>(null)
   const menuRef = useRef(menu)
@@ -142,116 +135,6 @@ export function TerminalView({
   onFontSizeChangeRef.current = onFontSizeChange
   resolvedThemeRef.current = resolvedTheme
   visibleRef.current = visible
-
-  // Centralized terminal size synchronization with stateful deduplication & automatic retry
-  const syncTerminalSize = (): void => {
-    if (disposedRef.current || !visibleRef.current) return
-    const currentTerm = termRef.current
-    const currentFit = fitRef.current
-    if (!currentTerm || !currentFit) return
-
-    try {
-      currentFit.fit()
-    } catch {
-      return /* container layout not yet measurable */
-    }
-
-    const cols = currentTerm.cols
-    const rows = currentTerm.rows
-    if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols <= 0 || rows <= 0) {
-      return
-    }
-
-    const target: TerminalSize = { cols, rows }
-    desiredSizeRef.current = target
-
-    // If a request for this exact target is already in flight, wait for its completion.
-    if (
-      inFlightSizeRef.current &&
-      inFlightSizeRef.current.cols === cols &&
-      inFlightSizeRef.current.rows === rows
-    ) {
-      return
-    }
-
-    // If another resize is currently in flight, let it finish; its finally block will check desiredSizeRef.
-    if (inFlightSizeRef.current) {
-      return
-    }
-
-    // If target size is already acknowledged by remote PTY, skip duplicate IPC call.
-    if (
-      acknowledgedSizeRef.current &&
-      acknowledgedSizeRef.current.cols === cols &&
-      acknowledgedSizeRef.current.rows === rows
-    ) {
-      return
-    }
-
-    inFlightSizeRef.current = target
-    metricsRef.current.resizeIpcCount++
-    publishMetrics(sessionId, metricsRef.current)
-    void Promise.resolve()
-      .then(() => {
-        if (disposedRef.current || !visibleRef.current) return
-        return window.api.sessions.resize(sessionId, cols, rows)
-      })
-      .then(() => {
-        if (disposedRef.current || !visibleRef.current) return
-        acknowledgedSizeRef.current = target
-        if (retryTimerRef.current != null) {
-          window.clearTimeout(retryTimerRef.current)
-          retryTimerRef.current = null
-        }
-      })
-      .catch(() => {
-        // Keep desiredSizeRef intact on failure; schedule an automatic retry if still visible
-        if (disposedRef.current || !visibleRef.current) return
-        if (retryTimerRef.current == null) {
-          retryTimerRef.current = window.setTimeout(() => {
-            retryTimerRef.current = null
-            if (!disposedRef.current && visibleRef.current) {
-              syncTerminalSize()
-            }
-          }, RESIZE_RETRY_DELAY_MS)
-        }
-      })
-      .finally(() => {
-        if (disposedRef.current) {
-          inFlightSizeRef.current = null
-          return
-        }
-        inFlightSizeRef.current = null
-        const latest = desiredSizeRef.current
-        if (
-          latest &&
-          visibleRef.current &&
-          (latest.cols !== target.cols || latest.rows !== target.rows)
-        ) {
-          syncTerminalSize()
-        }
-      })
-  }
-
-  const scheduleFit = (immediate = false): void => {
-    if (disposedRef.current || !visibleRef.current) return
-    if (fitTimerRef.current != null) {
-      window.clearTimeout(fitTimerRef.current)
-      fitTimerRef.current = null
-    }
-    if (immediate) {
-      requestAnimationFrame(() => {
-        if (!disposedRef.current && visibleRef.current) syncTerminalSize()
-      })
-      return
-    }
-    fitTimerRef.current = window.setTimeout(() => {
-      fitTimerRef.current = null
-      requestAnimationFrame(() => {
-        if (!disposedRef.current && visibleRef.current) syncTerminalSize()
-      })
-    }, RESIZE_DEBOUNCE_MS)
-  }
 
   useEffect(() => {
     disposedRef.current = false
@@ -328,12 +211,7 @@ export function TerminalView({
       window.api.sessions.write(sessionId, data)
     })
 
-    const ro = new ResizeObserver(() => {
-      metrics.resizeObserverCount++
-      publishMetrics(sessionId, metrics)
-      scheduleFit(false)
-    })
-    ro.observe(containerRef.current)
+    const stopObserving = observeContainer(containerRef.current)
 
     // Initial visible fit
     try {
@@ -345,21 +223,13 @@ export function TerminalView({
     return () => {
       unsub()
       onData.dispose()
-      ro.disconnect()
-      if (fitTimerRef.current != null) {
-        window.clearTimeout(fitTimerRef.current)
-        fitTimerRef.current = null
-      }
-      if (retryTimerRef.current != null) {
-        window.clearTimeout(retryTimerRef.current)
-        retryTimerRef.current = null
-      }
+      stopObserving()
       if (raf != null) {
         cancelAnimationFrame(raf)
         raf = null
       }
       disposedRef.current = true
-      inFlightSizeRef.current = null
+      dispose()
 
       // Perform legal pending flush before disposing term instance. Teardown
       // may write the remainder in one go; the live path stays frame-capped.
@@ -406,14 +276,7 @@ export function TerminalView({
 
   useEffect(() => {
     if (!visible || disposedRef.current) {
-      if (retryTimerRef.current != null) {
-        window.clearTimeout(retryTimerRef.current)
-        retryTimerRef.current = null
-      }
-      if (fitTimerRef.current != null) {
-        window.clearTimeout(fitTimerRef.current)
-        fitTimerRef.current = null
-      }
+      cancelTimers()
       return
     }
     // Tab became visible: fast fit on next animation frame

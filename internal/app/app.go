@@ -57,12 +57,13 @@ type App struct {
 	home         string
 	ctx          context.Context
 	sink         *wailsSink
+	diag         *diagnostics
 }
 
 // NewApp constructs an App whose services are initialised from the OS data
 // directory during startup.
 func NewApp() *App {
-	return &App{}
+	return &App{diag: diagnosticsFromEnv(os.Getenv, os.Stderr)}
 }
 
 // NewAppWithServices constructs an App with pre-wired services (test
@@ -78,6 +79,7 @@ func NewAppWithServices(dataDir string, h *hosts.Store, s *settings.Store, k *kn
 		home:      home,
 		mcpReg:    newMcpRegistration(),
 		agentKeys: newAgentKeyBackend(),
+		diag:      diagnosticsFromEnv(os.Getenv, os.Stderr),
 	}
 	app.wireServices(nil)
 	return app
@@ -94,6 +96,8 @@ func Stop(a *App, ctx context.Context) {
 }
 
 func (a *App) startup(ctx context.Context) {
+	var err error
+	defer a.diagnose(diagOperationGUIStartup, &err)()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.mcpReg == nil {
@@ -107,28 +111,41 @@ func (a *App) startup(ctx context.Context) {
 	}
 	dir, err := resolveDataDir()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "nodeshell: resolve data dir: %v\n", err)
+		a.reportStartupError("resolve data dir", err)
 		return
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "nodeshell: create data dir: %v\n", err)
+	if err = os.MkdirAll(dir, 0o700); err != nil {
+		a.reportStartupError("create data dir", err)
 		return
 	}
 	a.dataDir = dir
 	a.hosts = hosts.New(dir)
 	a.settings = settings.New(dir)
 	a.known = knownhosts.New(dir)
-	if err := a.known.Load(); err != nil {
-		fmt.Fprintf(os.Stderr, "nodeshell: load known hosts: %v\n", err)
+	if loadErr := a.known.Load(); loadErr != nil {
+		err = loadErr
+		a.reportStartupError("load known hosts", loadErr)
 	}
 	a.creds = credentials.New(keyring.NewBackend())
-	home, err := os.UserHomeDir()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "nodeshell: resolve user home: %v\n", err)
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		err = homeErr
+		a.reportStartupError("resolve user home", homeErr)
 	}
 	a.home = home
 	a.readKey = credentials.NewHomeReader(home)
 	a.wireServices(ctx)
+}
+
+// reportStartupError preserves user-facing startup errors when structured
+// diagnostics are disabled. When diagnostics are enabled, the sanitized record
+// is the only startup failure output, so raw error text and paths never reach
+// stderr.
+func (a *App) reportStartupError(context string, err error) {
+	if a != nil && a.diag != nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "nodeshell: %s: %v\n", context, err)
 }
 
 // shutdown is the Wails OnShutdown hook. It closes the Wails sink and
@@ -136,6 +153,7 @@ func (a *App) startup(ctx context.Context) {
 // before tearing down SFTP clients so pkg/sftp Close() never blocks waiting on
 // an open TCP socket.
 func (a *App) shutdown(context.Context) {
+	defer a.diagnose(diagOperationGUIShutdown, nil)()
 	a.mu.RLock()
 	ws := a.sink
 	perms := a.perms

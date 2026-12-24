@@ -1,6 +1,7 @@
 package credentials
 
 import (
+	"nodeshell/internal/localpathguard"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -124,5 +125,32 @@ func TestNewHomeReaderSeam(t *testing.T) {
 	}
 	if got != "SEAM" {
 		t.Fatalf("content = %q", got)
+	}
+}
+
+func TestReadPrivateKeyUsesPinnedFileAfterAncestorSwap(t *testing.T) {
+	home, outside := t.TempDir(), t.TempDir()
+	source := filepath.Join(home, ".ssh", "key")
+	writeFile(t, source, "verified inside key")
+	writeFile(t, filepath.Join(outside, "key"), "outside secret")
+	got, err := readPrivateKeyFile(source, home, func(p, h string) (*os.File, string, os.FileInfo, error) {
+		f, name, info, err := localpathguard.OpenExisting(p, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if err := os.Rename(filepath.Dir(source), filepath.Join(home, "old")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Dir(source)); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		return f, name, info, nil
+	})
+	if err != nil || got != "verified inside key" {
+		t.Fatalf("read %q via changed pathname: %v", got, err)
+	}
+	if _, err := ReadPrivateKeyFile(source, home); err == nil || err.Error() != ErrPathOutsideHome.Error() {
+		t.Fatalf("follow-up read: %v", err)
 	}
 }

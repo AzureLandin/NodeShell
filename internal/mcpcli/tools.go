@@ -11,6 +11,7 @@ import (
 	"nodeshell/internal/permission"
 	"nodeshell/internal/sessions"
 	"nodeshell/internal/sftpservice"
+	"nodeshell/internal/sshclient"
 )
 
 // Tool is one MCP tool definition served by tools/list (T1.7.4).
@@ -122,7 +123,7 @@ func Tools() []Tool {
 		{
 			Name:        "connect_host",
 			Description: "Connect to a saved host and open an SSH session for commands/SFTP.",
-			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"hostId":{"type":"string","description":"Host id from list_hosts"},"password":{"description":"Override password if not saved","type":"string"},"acceptHostKey":{"description":"Accept and store a new or changed host key. Default false — set true only after verifying the fingerprint.","type":"boolean"}},"required":["hostId"]}`),
+			InputSchema: mustSchema(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"hostId":{"type":"string","description":"Host id from list_hosts"},"password":{"description":"Override password if not saved","type":"string"},"acceptHostKey":{"description":"Accept and store a new or changed host key. Default false — set true only after verifying the fingerprint.","type":"boolean"},"expectedFingerprint":{"description":"Verified fingerprint, required when acceptHostKey is true. Accepts SHA256:... or bare base64.","type":"string"}},"required":["hostId"]}`),
 		},
 		{
 			Name:        "disconnect_session",
@@ -250,7 +251,14 @@ func handleConnectHost(r *Runtime, ctx context.Context, args map[string]any, _ C
 	if err != nil {
 		return nil, toolArgError(name, err)
 	}
-	return r.ConnectHost(ctx, hostID, sessions.ConnectOptions{Password: password, AcceptHostKey: acceptHostKey})
+	fp, err := argStringOpt(args, "expectedFingerprint")
+	if err != nil {
+		return nil, toolArgError(name, err)
+	}
+	if _, supplied := args["expectedFingerprint"]; (supplied || acceptHostKey) && sshclient.NormalizeFingerprint(fp) == "" {
+		return nil, toolArgError(name, fmt.Errorf("expectedFingerprint must contain a verified fingerprint"))
+	}
+	return r.ConnectHost(ctx, hostID, sessions.ConnectOptions{Password: password, AcceptHostKey: acceptHostKey, ExpectedFingerprint: fp})
 }
 
 func handleDisconnectSession(r *Runtime, _ context.Context, args map[string]any, _ CallOpts) (any, error) {
@@ -396,10 +404,6 @@ func handleSftpUpload(r *Runtime, ctx context.Context, args map[string]any, opts
 	}
 	if err := r.authorize(ctx, opts, name, sessionID, localPath, detail); err != nil {
 		return nil, err
-	}
-	if remotePath == "" && !isLocalDir(localPath) {
-		// SftpUpload still rejects paths outside the user home directory.
-		return r.SftpUpload(ctx, sessionID, localPath, remoteName)
 	}
 	return r.SftpUploadPath(ctx, sessionID, localPath, remoteName, remotePath)
 }
@@ -558,7 +562,7 @@ func argIntOpt(args map[string]any, key string) (int64, error) {
 	}
 	switch n := v.(type) {
 	case float64:
-		if n != float64(int64(n)) {
+		if n < -0x1p63 || n >= 0x1p63 || n != float64(int64(n)) {
 			return 0, fmt.Errorf("argument %q must be an integer", key)
 		}
 		return int64(n), nil

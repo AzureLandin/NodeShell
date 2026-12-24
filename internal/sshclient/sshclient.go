@@ -66,13 +66,14 @@ type Options struct {
 	Password string
 	// PrivateKey holds key CONTENT (from the OS keyring). When empty and
 	// PrivateKeyPath is set, KeyReader reads the path (home-boundary checked).
-	PrivateKey     string
-	PrivateKeyPath string
-	KeyReader      func(path string) (string, error)
-	AcceptHostKey  bool
-	Cols, Rows     int
-	HostKeys       HostKeys
-	Dialer         Dialer
+	PrivateKey          string
+	PrivateKeyPath      string
+	KeyReader           func(path string) (string, error)
+	AcceptHostKey       bool
+	ExpectedFingerprint string
+	Cols, Rows          int
+	HostKeys            HostKeys
+	Dialer              Dialer
 	// Deadline caps the whole dial+handshake. Zero uses HardDeadline (10.5s);
 	// tests shorten it.
 	Deadline time.Duration
@@ -103,8 +104,11 @@ type Session struct {
 
 	mu            sync.Mutex
 	closed        bool
+	noShell       bool
 	stopKeepAlive chan struct{}
 	stopOnce      sync.Once
+	sftpSlots     chan struct{}
+	execSlots     chan struct{}
 }
 
 // Connect establishes an SSH connection: TCP dial, host-key verification
@@ -165,7 +169,7 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	}
 
 	if opts.NoShell {
-		sess := &Session{client: client, fingerprint: acceptedFingerprint}
+		sess := &Session{client: client, fingerprint: acceptedFingerprint, noShell: true}
 		sess.startKeepAlive(opts.KeepAliveInterval, opts.KeepAliveTimeout, opts.KeepAliveMaxMissed)
 		return sess, nil
 	}
@@ -462,6 +466,16 @@ func hostKeyCallback(opts Options, accepted *string) ssh.HostKeyCallback {
 		result, err := opts.HostKeys.Check(opts.Host, opts.Port, fp)
 		if err != nil {
 			return mapCheckError(err)
+		}
+		if opts.ExpectedFingerprint != "" {
+			want := NormalizeFingerprint(opts.ExpectedFingerprint)
+			if want == "" || fp != want {
+				code := apperror.HostKeyUnknown
+				if result.Status == "changed" {
+					code = apperror.HostKeyChanged
+				}
+				return &Error{Code: code, Message: fmt.Sprintf("Host key SHA256:%s does not match the expected fingerprint", fp), Fingerprint: fp, Previous: result.Previous}
+			}
 		}
 		switch result.Status {
 		case "ok":

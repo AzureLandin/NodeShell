@@ -9,7 +9,8 @@ import (
 )
 
 // SessionsConnect establishes an interactive SSH session for the host.
-func (a *App) SessionsConnect(hostID string, opts sessions.ConnectOptions) (sessions.ConnectResult, error) {
+func (a *App) SessionsConnect(hostID string, opts sessions.ConnectOptions) (res sessions.ConnectResult, err error) {
+	defer a.diagnose(diagOperationSessionsConnect, &err)()
 	m, err := requireService(a, func() *sessions.Manager { return a.sessions })
 	if err != nil {
 		return sessions.ConnectResult{}, err
@@ -36,7 +37,8 @@ func (a *App) SessionsResize(sessionID string, cols, rows int) error {
 }
 
 // SessionsDisconnect ends the session; unknown ids are a no-op success.
-func (a *App) SessionsDisconnect(sessionID string) error {
+func (a *App) SessionsDisconnect(sessionID string) (err error) {
+	defer a.diagnose(diagOperationSessionsDisconnect, &err)()
 	m, err := requireService(a, func() *sessions.Manager { return a.sessions })
 	if err != nil {
 		return err

@@ -5,17 +5,15 @@ import { useTranslation } from 'react-i18next'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import {
   faArrowsRotate,
-  faArrowUpRightFromSquare,
-  faCheck,
-  faCopy,
   faNetworkWired,
   faRightLeft,
   faSpinner,
-  faStop,
   faTriangleExclamation
 } from '@fortawesome/free-solid-svg-icons'
 import { parseIpcThrownError } from '../../../../shared/ipc-error'
 import type { Tunnel, TunnelListener } from '../../../../shared/types'
+import { useSessionLifetime } from '../../ui/use-session-lifetime'
+import { TunnelListenerRow } from './TunnelListenerRow'
 
 const classes = bindStyles(styles)
 
@@ -44,21 +42,16 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
-  const lifetime = useRef(0)
-  const currentSession = useRef<string | null>(null)
+  const { isCurrent, currentGeneration } = useSessionLifetime(activeSessionId, connected)
   const readRevision = useRef(0)
   const commandPending = useRef(false)
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  const isCurrent = useCallback(
-    (id: string, generation: number): boolean =>
-      currentSession.current === id && lifetime.current === generation,
-    []
-  )
+  // `refresh` is the auto-refresh effect's callback. Keep the translator in a
+  // ref so a language switch only re-renders labels, not re-runs remote scans.
+  const tRef = useRef(t)
+  tRef.current = t
 
   useLayoutEffect(() => {
-    lifetime.current += 1
-    currentSession.current = connected ? activeSessionId : null
     commandPending.current = false
     setListeners([])
     setTunnels([])
@@ -68,9 +61,7 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
     setError(null)
     setCopiedKey(null)
     return () => {
-      lifetime.current += 1
       readRevision.current += 1
-      currentSession.current = null
       if (copyTimer.current !== null) clearTimeout(copyTimer.current)
     }
   }, [activeSessionId, connected])
@@ -78,7 +69,7 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
   const usable = Boolean(activeSessionId && connected)
 
   const refresh = useCallback(async (): Promise<void> => {
-    const generation = lifetime.current
+    const generation = currentGeneration()
     if (
       !activeSessionId ||
       !connected ||
@@ -109,12 +100,12 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
     } catch (e) {
       if (!isCurrent(activeSessionId, generation) || revision !== readRevision.current) return
       setListeners([])
-      setError(parseIpcThrownError(e).message || t('tunnels.unavailable'))
+      setError(parseIpcThrownError(e).message || tRef.current('tunnels.unavailable'))
     } finally {
       if (isCurrent(activeSessionId, generation) && revision === readRevision.current)
         setLoading(false)
     }
-  }, [activeSessionId, connected, t, isCurrent])
+  }, [activeSessionId, connected, isCurrent, currentGeneration])
 
   useEffect(() => {
     void refresh()
@@ -130,7 +121,7 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
   }
 
   const forward = async (targets: TunnelListener[]): Promise<void> => {
-    const generation = lifetime.current
+    const generation = currentGeneration()
     if (!activeSessionId || !isCurrent(activeSessionId, generation) || commandPending.current)
       return
     commandPending.current = true
@@ -170,7 +161,7 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
     )
 
   const stopOne = async (tun: Tunnel): Promise<void> => {
-    const generation = lifetime.current
+    const generation = currentGeneration()
     if (!activeSessionId || !isCurrent(activeSessionId, generation) || commandPending.current)
       return
     commandPending.current = true
@@ -195,12 +186,14 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
   }
 
   const copyLocal = async (tun: Tunnel): Promise<void> => {
-    const generation = lifetime.current
+    const generation = currentGeneration()
     const text = `${tun.localHost}:${tun.localPort}`
     const key = listenerKey(tun.remoteAddr, tun.remotePort)
     try {
       await navigator.clipboard.writeText(text)
-      if (!isCurrent(tun.sessionId, generation)) return
+      // Match refresh/start/stop: ownership is the active panel session, not
+      // the id baked into a possibly stale tunnel record.
+      if (!activeSessionId || !isCurrent(activeSessionId, generation)) return
       setCopiedKey(key)
       if (copyTimer.current !== null) clearTimeout(copyTimer.current)
       copyTimer.current = setTimeout(() => {
@@ -213,7 +206,10 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
   }
 
   const openLocal = (tun: Tunnel): void => {
-    void window.api.app.openExternal?.(`http://${tun.localHost}:${tun.localPort}`)
+    const promise = window.api.app.openExternal?.(`http://${tun.localHost}:${tun.localPort}`)
+    // Opening the URL is best-effort: a rejected IPC must not surface as an
+    // unhandled promise rejection (the panel may already be stale/unmounted).
+    if (promise) void promise.catch(() => undefined)
   }
 
   const selectedUnmappedCount = listeners.filter((l) => {
@@ -237,11 +233,7 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
             />
             <h3 className={classes('tunnel-title')}>{t('tunnels.headerTitle')}</h3>
           </div>
-          <span
-            className={classes(
-              `tunnel-session-badge ${usable ? 'is-connected' : 'is-disconnected'}`
-            )}
-          >
+          <span className={classes(`tunnel-session-badge${usable ? ' is-connected' : ''}`)}>
             <span className={classes('tunnel-status-dot')} aria-hidden="true" />
             <span>{usable ? t('tunnels.connected') : t('tunnels.disconnected')}</span>
           </span>
@@ -310,7 +302,7 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
       )}
 
       {usable && error && (
-        <div className={classes('tunnel-empty tunnel-empty-error')}>
+        <div className={classes('tunnel-empty tunnel-empty-error')} role="alert">
           <div className={classes('tunnel-empty-icon-wrap is-error')} aria-hidden="true">
             <FontAwesomeIcon
               icon={faTriangleExclamation}
@@ -345,100 +337,23 @@ export function TunnelPanel({ activeSessionId, connected }: TunnelPanelProps): R
         <ul className={classes('tunnel-list')}>
           {listeners.map((l) => {
             const key = listenerKey(l.bind, l.port)
-            const tun = findTunnel(tunnels, l.bind, l.port)
-            const busy = busyKey === key
-            const isCopied = copiedKey === key
-
             return (
-              <li key={key} className={classes(`tunnel-row${tun ? ' is-mapped' : ''}`)}>
-                <div className={classes('tunnel-row-header')}>
-                  <label className={classes('tunnel-pick')}>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(key)}
-                      disabled={loading || busyKey !== null}
-                      onChange={() => toggle(key)}
-                      aria-label={t('tunnels.portLabel', { bind: l.bind, port: l.port })}
-                    />
-                    <span className={classes('tunnel-port')}>{l.port}</span>
-                    <span className={classes('tunnel-bind')} title={l.bind}>
-                      {l.bind}
-                    </span>
-                  </label>
-                  <span
-                    className={classes(
-                      `tunnel-state-tag ${busy ? 'is-busy' : tun ? 'is-mapped' : 'is-unmapped'}`
-                    )}
-                  >
-                    {busy
-                      ? t('tunnels.statusMapping')
-                      : tun
-                        ? t('tunnels.statusMapped')
-                        : t('tunnels.statusUnmapped')}
-                  </span>
-                </div>
-
-                {tun ? (
-                  <div className={classes('tunnel-live')}>
-                    <span
-                      className={classes('tunnel-local')}
-                      title={`${tun.localHost}:${tun.localPort}`}
-                    >
-                      {tun.localHost}:{tun.localPort}
-                    </span>
-                    <div className={classes('tunnel-item-actions')}>
-                      <button
-                        type="button"
-                        className={classes('btn-secondary btn-sm')}
-                        onClick={() => void copyLocal(tun)}
-                        title={t('tunnels.copy')}
-                        aria-label={t('tunnels.copy')}
-                      >
-                        <FontAwesomeIcon icon={isCopied ? faCheck : faCopy} aria-hidden="true" />
-                        <span>{isCopied ? t('tunnels.copied') : t('tunnels.copy')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={classes('btn-secondary btn-sm')}
-                        onClick={() => openLocal(tun)}
-                        title={t('tunnels.open')}
-                        aria-label={t('tunnels.open')}
-                      >
-                        <FontAwesomeIcon icon={faArrowUpRightFromSquare} aria-hidden="true" />
-                        <span>{t('tunnels.open')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={classes('btn-danger btn-sm')}
-                        disabled={loading || busyKey !== null}
-                        onClick={() => void stopOne(tun)}
-                        title={t('tunnels.stop')}
-                        aria-label={t('tunnels.stop')}
-                      >
-                        <FontAwesomeIcon icon={faStop} aria-hidden="true" />
-                        <span>{t('tunnels.stop')}</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className={classes('tunnel-unmapped-action')}>
-                    <button
-                      type="button"
-                      className={classes('btn-secondary btn-sm')}
-                      disabled={loading || busyKey !== null}
-                      onClick={() => void forwardOne(l.bind, l.port)}
-                      title={t('tunnels.map')}
-                    >
-                      <FontAwesomeIcon
-                        icon={busy ? faSpinner : faRightLeft}
-                        className={classes(busy ? 'fa-spin' : '')}
-                        aria-hidden="true"
-                      />
-                      <span>{t('tunnels.map')}</span>
-                    </button>
-                  </div>
-                )}
-              </li>
+              <TunnelListenerRow
+                key={key}
+                rowKey={key}
+                listener={l}
+                tunnel={findTunnel(tunnels, l.bind, l.port)}
+                selected={selected.has(key)}
+                busy={busyKey === key}
+                copied={copiedKey === key}
+                loading={loading}
+                busyKey={busyKey}
+                onToggle={toggle}
+                onForward={(bind, port) => void forwardOne(bind, port)}
+                onCopy={(tun) => void copyLocal(tun)}
+                onOpen={openLocal}
+                onStop={(tun) => void stopOne(tun)}
+              />
             )
           })}
         </ul>

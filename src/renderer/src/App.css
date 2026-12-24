@@ -133,9 +133,7 @@ button.icon-rail-btn[aria-pressed='true'] {
 .sidebar-tab-panel[hidden] {
   display: none;
 }
-.sidebar-placeholder,
-.sidebar-monitor,
-.sidebar-tunnels {
+.sidebar-monitor {
   flex: 1;
   min-height: 0;
   padding: 16px 14px;
@@ -197,12 +195,6 @@ button.icon-rail-btn[aria-pressed='true'] {
   font-weight: 700;
   color: var(--monitor-text);
 }
-.sidebar-placeholder-body {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--monitor-text-muted);
-}
 .sidebar-tabs {
   display: flex;
   flex-shrink: 0;
@@ -249,8 +241,13 @@ button.icon-rail-btn[aria-pressed='true'] {
   opacity: 1;
 }
 .sidebar-tunnels {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 14px;
+  padding-bottom: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-bottom: 8px;
 }

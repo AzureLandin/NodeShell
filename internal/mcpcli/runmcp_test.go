@@ -1,6 +1,7 @@
 package mcpcli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"nodeshell/internal/apperror"
 	"nodeshell/internal/credentials"
 	"nodeshell/internal/permission"
+	"nodeshell/internal/sessions"
 )
 
 // nopCredBackend satisfies credentials.Backend without touching the OS
@@ -50,9 +53,6 @@ func TestRunMCPHandshake(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}`,
 	}, "\n") + "\n"
 
-	// Keep stdin open until all responses arrive. strings.NewReader hits EOF as
-	// soon as the last byte is read, which races Serve's EOF→cancel-in-flight
-	// path and can drop the final tools/call response.
 	var out, errOut syncBuffer
 	inR, inW := io.Pipe()
 	done := make(chan error, 1)
@@ -184,5 +184,70 @@ func runMCPListHosts(t *testing.T) {
 	}
 	if errOut.String() != "" {
 		t.Fatalf("stderr = %q, want clean", errOut.String())
+	}
+}
+
+func TestRunMCPSettingsReadFailureRequiresLocalPermission(t *testing.T) {
+	for _, state := range []string{"missing", "corrupt", "unreadable"} {
+		t.Run(state, func(t *testing.T) {
+			dir := t.TempDir()
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "hosts.json"), []byte(`{"hosts":[{"id":"h1","name":"lab","host":"192.0.2.1","port":22,"username":"user","authMethod":"password"}]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			settingsPath := filepath.Join(dir, "settings.json")
+			switch state {
+			case "corrupt":
+				if err := os.WriteFile(settingsPath, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				if err := os.Mkdir(settingsPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldDir, oldHome, oldCreds, oldMgr, oldGate := resolveDataDir, userHomeDir, newCredentials, newSessionManager, newPermissionGate
+			t.Cleanup(func() {
+				resolveDataDir, userHomeDir, newCredentials, newSessionManager, newPermissionGate = oldDir, oldHome, oldCreds, oldMgr, oldGate
+			})
+			resolveDataDir = func() (string, error) { return dir, nil }
+			userHomeDir = func() (string, error) { return home, nil }
+			newCredentials = func() *credentials.Store { return credentials.New(nopCredBackend{}) }
+			m := newFakeManager()
+			m.execOut = "allowed"
+			newSessionManager = func(sessions.Deps) mcpManager { return m }
+			constructed, asked := 0, 0
+			newPermissionGate = func() permission.Gate {
+				constructed++
+				return recordingPermGate{fn: func(req permission.Request) permission.Decision {
+					asked++
+					return permission.DecisionDeny
+				}}
+			}
+			inR, inW := io.Pipe()
+			outR, outW := io.Pipe()
+			t.Cleanup(func() { _ = inW.Close(); _ = outR.Close(); _ = outW.Close() })
+			var errOut syncBuffer
+			ms := &mcpSession{t: t, inW: inW, outR: bufio.NewReader(outR), outW: outW, done: make(chan error, 1)}
+			go func() { ms.done <- RunMCP(context.Background(), inR, outW, &errOut) }()
+			resultOf(t, ms.send(initializeRequest))
+			conn := resultOf(t, ms.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connect_host","arguments":{"hostId":"h1"}}}`))
+			var connect ConnectResult
+			if err := json.Unmarshal([]byte(toolText(t, conn)), &connect); err != nil || connect.SessionID == "" {
+				t.Fatalf("connect = %v, %v", conn, err)
+			}
+			result := resultOf(t, ms.send(toolRunRequest(2, connect.SessionID, "echo test")))
+			if err := ms.close(); err != nil {
+				t.Fatal(err)
+			}
+			text := toolText(t, result)
+			if state == "missing" {
+				if constructed != 0 || asked != 0 || errOut.Len() != 0 || result["isError"] == true || text != "allowed" {
+					t.Fatalf("missing settings: gate=%d asks=%d stderr=%q result=%v", constructed, asked, errOut.String(), result)
+				}
+			} else if constructed != 1 || asked != 1 || !strings.Contains(errOut.String(), "using local permissions") || result["isError"] != true || !strings.Contains(text, apperror.PermissionDenied) {
+				t.Fatalf("settings failure: gate=%d asks=%d stderr=%q result=%v", constructed, asked, errOut.String(), result)
+			}
+		})
 	}
 }

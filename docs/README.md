@@ -7,6 +7,8 @@
 - [Wails 重构设计](design/wails-rebuild.md)
 - [前端工程改造计划](design/frontend-engineering-plan.md)：五项问题的方案与 P0—P8 实施记录；P8 代码门禁及三平台 CI 已通过，原生交互、真实性能与正式签名/公证仍待验收。
 - [前端结构与维护约定](design/frontend-structure.md)：P7 后的功能入口、状态所有权、依赖方向和样式边界。
+- [本地诊断日志](design/local-diagnostics.md)：显式开启的 stderr 结构化诊断日志及隐私边界。
+- [性能与资源生命周期检查](design/performance-checks.md)：压力测试、既有基准与原生桌面端验收方法。
 - [P8 验收记录](reports/ui/frontend-p8-acceptance.md)：竞态修复、420 项测试、三平台 CI、本机打包、同工具链体积对比及待完成门禁。
 
 ## 历史报告

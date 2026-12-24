@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from './button'
 import {
@@ -31,6 +31,7 @@ export function ConfirmModal({
   onCancel
 }: ConfirmModalProps): React.JSX.Element {
   const { t } = useTranslation()
+  const titleId = useId()
   const [open, setOpen] = useState(true)
   const popupRef = useRef<HTMLDivElement | null>(null)
   const confirmRef = useRef<HTMLButtonElement | null>(null)
@@ -69,11 +70,11 @@ export function ConfirmModal({
             <AlertDialogPopup
               ref={popupRef}
               className="modal confirm-modal"
-              aria-labelledby="confirm-modal-title"
+              aria-labelledby={titleId}
               aria-modal="true"
               initialFocus={confirmRef}
             >
-              <AlertDialogTitle id="confirm-modal-title" className="modal-title">
+              <AlertDialogTitle id={titleId} className="modal-title">
                 {title}
               </AlertDialogTitle>
               <AlertDialogDescription className="confirm-modal-message">
@@ -83,13 +84,7 @@ export function ConfirmModal({
                 <AlertDialogClose className="btn-secondary">
                   {cancelLabel ?? t('common.cancel')}
                 </AlertDialogClose>
-                <Button
-                  type="button"
-                  variant="primary"
-                  ref={confirmRef}
-                  onClick={onConfirm}
-                  autoFocus
-                >
+                <Button type="button" variant="primary" ref={confirmRef} onClick={onConfirm}>
                   {confirmLabel ?? t('common.confirm')}
                 </Button>
               </div>

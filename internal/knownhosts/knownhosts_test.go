@@ -1,11 +1,18 @@
 package knownhosts
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"nodeshell/internal/atomicfile"
 )
 
 func newStore(t *testing.T) *Store {
@@ -250,5 +257,159 @@ func TestCheckReadFailureIsCodedAndPathFree(t *testing.T) {
 	}
 	if strings.Contains(e.Message, dir) {
 		t.Fatalf("error message %q leaks the store path %q", e.Message, dir)
+	}
+}
+
+func TestStoresMergeAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	a, b := New(dir), New(dir)
+	for _, store := range []*Store{a, b} {
+		if err := store.Load(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, entry := range []struct {
+		store *Store
+		host  string
+		fp    string
+	}{{a, "a", "old"}, {b, "b", "fp2"}, {a, "a", "new"}} {
+		if err := entry.store.Remember(entry.host, 22, entry.fp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := b.CheckSync("a", 22, "old"); err != nil || got.Status != "ok" {
+		t.Fatalf("CheckSync must still use its last snapshot: %+v, %v", got, err)
+	}
+	if got, err := b.Check("a", 22, "old"); err != nil || got.Status != "changed" || got.Previous != "new" {
+		t.Fatalf("Check did not refresh the fingerprint: %+v, %v", got, err)
+	}
+	for _, store := range []*Store{a, b, New(dir)} {
+		for host, fp := range map[string]string{"a": "new", "b": "fp2"} {
+			if got, err := store.Check(host, 22, fp); err != nil || got.Status != "ok" {
+				t.Fatalf("Check(%s) = %+v, %v", host, got, err)
+			}
+		}
+	}
+}
+
+func TestConcurrentStoresKeepAllHosts(t *testing.T) {
+	dir := t.TempDir()
+	stores := []*Store{New(dir), New(dir), New(dir)}
+	var group sync.WaitGroup
+	for i := range 24 {
+		group.Go(func() {
+			store := stores[i%len(stores)]
+			host := fmt.Sprintf("h%d", i)
+			if err := store.Remember(host, 22, "fp"); err != nil {
+				t.Errorf("Remember(%s): %v", host, err)
+				return
+			}
+			if got, err := stores[(i+1)%len(stores)].Check(host, 22, "fp"); err != nil || got.Status != "ok" {
+				t.Errorf("Check(%s) = %+v, %v", host, got, err)
+			}
+		})
+	}
+	group.Wait()
+	for _, store := range stores {
+		if err := store.Load(); err != nil || len(store.cache) != 24 {
+			t.Fatalf("Load has %d hosts, want 24: %v", len(store.cache), err)
+		}
+	}
+}
+
+func TestRememberRejectsCorruptDiskAfterLoad(t *testing.T) {
+	store := newStore(t)
+	if err := store.Remember("known", 22, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	for _, corrupt := range []string{"", "null", `{"known:22":null}`, "{broken"} {
+		if err := os.WriteFile(store.path, []byte(corrupt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, checkErr := store.Check("known", 22, "fp")
+		for _, err := range []error{checkErr, store.Remember("new", 22, "fp2")} {
+			var e *Error
+			if !asKnownError(err, &e) || e.Code != "CONFIG_READ_FAILED" {
+				t.Fatalf("invalid disk snapshot %q did not produce CONFIG_READ_FAILED: %v", corrupt, err)
+			}
+		}
+		if raw, err := os.ReadFile(store.path); err != nil || string(raw) != corrupt {
+			t.Fatalf("invalid bytes overwritten: %q, %v", raw, err)
+		}
+	}
+}
+
+func TestRememberWaitsForProcessLock(t *testing.T) {
+	const childDir = "NODESHELL_TEST_KNOWNHOSTS_DIR"
+	if dir := os.Getenv(childDir); dir != "" {
+		store := New(dir)
+		if err := store.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "child-ready"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Remember("child", 22, "fp-child"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	dir := t.TempDir()
+	store := New(dir)
+	lock, err := atomicfile.Lock(store.path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRememberWaitsForProcessLock$")
+	cmd.Env = append(os.Environ(), childDir+"="+dir, "GORACE=atexit_sleep_ms=0")
+	type result struct {
+		out []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer close(done)
+		out, err := cmd.CombinedOutput()
+		done <- result{out, err}
+	}()
+	defer func() {
+		cancel()
+		for range done {
+		}
+	}()
+	deadline := time.After(3 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "child-ready")); err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("child did not load its baseline")
+		case <-ticker.C:
+		}
+	}
+	select {
+	case child := <-done:
+		t.Fatalf("child returned before the lock was released: %s, %v", child.out, child.err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	if err := atomicfile.WriteJSON(store.path, map[string]string{"parent:22": "fp-parent"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if child := <-done; child.err != nil {
+		t.Fatalf("child failed: %s, %v", child.out, child.err)
+	}
+	for host, fp := range map[string]string{"parent": "fp-parent", "child": "fp-child"} {
+		if got, err := store.Check(host, 22, fp); err != nil || got.Status != "ok" {
+			t.Errorf("Check(%s) = %+v, %v", host, got, err)
+		}
 	}
 }

@@ -31,8 +31,6 @@ body {
   color: var(--text-primary);
   background: var(--bg-app);
   -webkit-font-smoothing: antialiased;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
 /* Unified thin dark scrollbars (SFTP, sidebar, lists, Radix Select, etc.) */
@@ -146,12 +144,8 @@ select {
 }
 
 .modal.confirm-modal {
-  width: min(420px, calc(100vw - 40px));
-  padding: 22px 24px 20px;
-}
-
-.modal.confirm-modal {
   width: min(460px, calc(100vw - 40px));
+  padding: 22px 24px 20px;
 }
 
 .modal.modal--animated {

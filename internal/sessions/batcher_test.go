@@ -94,9 +94,13 @@ func TestBatcherTimerKeepsFlushing(t *testing.T) {
 	defer b.Close()
 	for i := 0; i < 5; i++ {
 		b.Add([]byte("x"))
-		time.Sleep(40 * time.Millisecond)
+		waitFor(t, time.Second, fmt.Sprintf("flush %d", i+1), func() bool {
+			return c.count() == i+1
+		})
+		if got := c.chunk(i); got != "x" {
+			t.Fatalf("chunk %d = %q, want x", i, got)
+		}
 	}
-	waitFor(t, time.Second, "5 flushes", func() bool { return c.count() >= 5 })
 	if got := c.all(); got != "xxxxx" {
 		t.Fatalf("all = %q", got)
 	}

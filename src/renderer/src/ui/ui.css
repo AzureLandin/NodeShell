@@ -25,9 +25,11 @@
 
 /*
  * `surfaces.css` pins the menu with `position: fixed`. Base UI positions the
- * wrapper element, so the popup itself becomes a normal box inside it.
+ * wrapper element, so the popup itself becomes a normal box inside it. Keep
+ * parent-child specificity above single-class module selectors regardless of
+ * CSS bundle order.
  */
-[data-bui-context-menu-popup] {
+[data-bui-context-menu-positioner] > [data-bui-context-menu-popup] {
   position: relative;
   top: auto;
   right: auto;
@@ -88,13 +90,10 @@
 }
 
 [data-bui-toast-viewport] > [data-bui-toast] {
-  pointer-events: auto;
-}
-
-[data-bui-toast] {
   position: relative;
   right: auto;
   bottom: auto;
+  pointer-events: auto;
 }
 
 /* --------------------------------------------------------------------------
@@ -106,10 +105,11 @@
 }
 
 /*
- * `surfaces.css` pins the transfer panel with `position: fixed`. Base UI positions
- * the wrapper element, so the panel itself becomes a normal box inside it.
+ * Base UI positions the wrapper element (`positioner`), so the popup itself
+ * must stay a normal in-flow box inside it. Keeping parent-child specificity
+ * prevents later CSS modules from re-pinning the popup with `position: fixed`.
  */
-[data-bui-popover-popup] {
+[data-bui-popover-positioner] > [data-bui-popover-popup] {
   position: relative;
   top: auto;
   right: auto;

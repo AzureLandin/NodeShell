@@ -39,6 +39,16 @@ func Fingerprint(key ssh.PublicKey) string {
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
+// NormalizeFingerprint strips optional SHA256: notation without changing the base64 body.
+func NormalizeFingerprint(fp string) string {
+	fp = strings.TrimSpace(fp)
+	const prefix = "SHA256:"
+	if len(fp) >= len(prefix) && strings.EqualFold(fp[:len(prefix)], prefix) {
+		fp = fp[len(prefix):]
+	}
+	return strings.TrimSpace(fp)
+}
+
 // Windows WSA error codes. The syscall package maps ECONNREFUSED etc. to
 // invented values that never equal a real errno on Windows, so the raw
 // values are compared directly; on other platforms these numbers are unused.
