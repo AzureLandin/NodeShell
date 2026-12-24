@@ -130,8 +130,19 @@ func TestNewHomeReaderSeam(t *testing.T) {
 
 func TestReadPrivateKeyUsesPinnedFileAfterAncestorSwap(t *testing.T) {
 	home, outside := t.TempDir(), t.TempDir()
-	source := filepath.Join(home, ".ssh", "key")
-	writeFile(t, source, "verified inside key")
+	sshDir := filepath.Join(home, ".ssh")
+	source := filepath.Join(sshDir, "key")
+	if runtime.GOOS == "windows" {
+		// Windows refuses to rename a directory containing the pinned open
+		// file, so point the ancestor path at an in-home directory through a
+		// symlink and switch that link instead of moving the directory.
+		writeFile(t, filepath.Join(home, "real-ssh", "key"), "verified inside key")
+		if err := os.Symlink("real-ssh", sshDir); err != nil {
+			t.Skipf("directory symlink unavailable: %v", err)
+		}
+	} else {
+		writeFile(t, source, "verified inside key")
+	}
 	writeFile(t, filepath.Join(outside, "key"), "outside secret")
 	got, err := readPrivateKeyFile(source, home, func(p, h string) (*os.File, string, os.FileInfo, error) {
 		f, name, info, err := localpathguard.OpenExisting(p, h)
@@ -139,10 +150,14 @@ func TestReadPrivateKeyUsesPinnedFileAfterAncestorSwap(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = f.Close() })
-		if err := os.Rename(filepath.Dir(source), filepath.Join(home, "old")); err != nil {
+		if runtime.GOOS == "windows" {
+			if err := os.Remove(sshDir); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Rename(sshDir, filepath.Join(home, "old")); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(outside, filepath.Dir(source)); err != nil {
+		if err := os.Symlink(outside, sshDir); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
 		return f, name, info, nil

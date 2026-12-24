@@ -1205,18 +1205,37 @@ func TestLocalSFTPAncestorReplacementCannotEscapeHome(t *testing.T) {
 			if op == "upload-tree" {
 				sub = filepath.Join(home, "tree", "sub")
 			}
-			writeLocal(t, filepath.Join(sub, "file"), "inside")
+			windowsSymlinkSwap := runtime.GOOS == "windows" && op == "upload"
+			if windowsSymlinkSwap {
+				// Windows cannot rename a directory containing the pinned open
+				// source file, so switch an in-home directory symlink instead.
+				inside := filepath.Join(filepath.Dir(sub), "inside")
+				writeLocal(t, filepath.Join(inside, "file"), "inside")
+				makeLocalSymlink(t, inside, sub)
+			} else {
+				writeLocal(t, filepath.Join(sub, "file"), "inside")
+			}
 			writeLocal(t, filepath.Join(outside, "file"), "outside")
 			writeLocal(t, filepath.Join(root, "file"), "remote")
 			writeLocal(t, filepath.Join(root, "tree", "file"), "remote tree")
 			var once sync.Once
 			var swapErr error
+			var moveBlocked bool
 			swap := func(p string) {
 				if strings.HasPrefix(op, "upload") && p != "." {
 					return
 				}
 				once.Do(func() {
-					swapErr = os.Rename(sub, filepath.Join(filepath.Dir(sub), "old"))
+					if windowsSymlinkSwap {
+						swapErr = os.Remove(sub)
+					} else {
+						swapErr = os.Rename(sub, filepath.Join(filepath.Dir(sub), "old"))
+						// Only a single-file download pins sub itself during this hook.
+						if runtime.GOOS == "windows" && op == "download" && errors.Is(swapErr, os.ErrPermission) {
+							moveBlocked = true
+							return
+						}
+					}
 					if swapErr == nil {
 						swapErr = os.Symlink(outside, sub)
 					}
@@ -1251,18 +1270,30 @@ func TestLocalSFTPAncestorReplacementCannotEscapeHome(t *testing.T) {
 			case "download-tree":
 				_, err = svc.DownloadPathTree(context.Background(), "s1", "tree", filepath.Join(sub, "target"))
 			}
-			if swapErr != nil {
-				t.Fatal(swapErr)
-			}
-			if info, err := os.Lstat(sub); err != nil || info.Mode()&os.ModeSymlink == 0 {
-				t.Fatalf("test hook did not replace ancestor: %v", err)
-			}
-			if op != "upload" && (err == nil || strings.Contains(err.Error(), outside)) {
-				t.Fatalf("transfer accepted replacement or leaked the path: %v", err)
-			}
-			if op == "upload-tree" {
-				if _, err := os.Stat(filepath.Join(root, "uploaded-tree", "sub", "file")); !os.IsNotExist(err) {
-					t.Fatalf("out-of-home tree file published: %v", err)
+			if moveBlocked {
+				// The OS prevented replacement. Verify the original target was
+				// updated and the lock was released when the transfer finished.
+				got, readErr := os.ReadFile(filepath.Join(sub, "file"))
+				if err != nil || readErr != nil || string(got) != "remote" {
+					t.Fatalf("pinned download = %q, %v, %v", got, readErr, err)
+				}
+				if err := os.Rename(sub, filepath.Join(home, "old")); err != nil {
+					t.Fatalf("rename after download: %v", err)
+				}
+			} else {
+				if swapErr != nil {
+					t.Fatal(swapErr)
+				}
+				if info, err := os.Lstat(sub); err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("test hook did not replace ancestor: %v", err)
+				}
+				if op != "upload" && (err == nil || strings.Contains(err.Error(), outside)) {
+					t.Fatalf("transfer accepted replacement or leaked the path: %v", err)
+				}
+				if op == "upload-tree" {
+					if _, err := os.Stat(filepath.Join(root, "uploaded-tree", "sub", "file")); !os.IsNotExist(err) {
+						t.Fatalf("out-of-home tree file published: %v", err)
+					}
 				}
 			}
 			victim, readErr := os.ReadFile(filepath.Join(outside, "file"))

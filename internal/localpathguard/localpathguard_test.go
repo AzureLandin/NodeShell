@@ -343,7 +343,16 @@ func TestRootRejectsAncestorSwapAfterResolution(t *testing.T) {
 
 func TestRootCommitRejectsParentSwapAndRemovesTemp(t *testing.T) {
 	home, outside := t.TempDir(), t.TempDir()
-	writeFile(t, filepath.Join(home, "sub", "file"), "old")
+	sub := filepath.Join(home, "sub")
+	oldDir := filepath.Join(home, "old")
+	if runtime.GOOS == "windows" {
+		// Windows cannot rename a directory while the pinned download target
+		// holds it open; switch an in-home directory symlink instead.
+		writeFile(t, filepath.Join(oldDir, "file"), "old")
+		makeSymlink(t, filepath.Base(oldDir), sub)
+	} else {
+		writeFile(t, filepath.Join(sub, "file"), "old")
+	}
 	victim := filepath.Join(outside, "file")
 	writeFile(t, victim, "victim")
 	b, err := OpenHome(home)
@@ -363,11 +372,14 @@ func TestRootCommitRejectsParentSwapAndRemovesTemp(t *testing.T) {
 	if _, err := tmp.WriteString("new"); err != nil {
 		t.Fatal(err)
 	}
-	oldDir := filepath.Join(home, "old")
-	if err := os.Rename(filepath.Join(home, "sub"), oldDir); err != nil {
+	if runtime.GOOS == "windows" {
+		if err := os.Remove(sub); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Rename(sub, oldDir); err != nil {
 		t.Fatal(err)
 	}
-	makeSymlink(t, outside, filepath.Join(home, "sub"))
+	makeSymlink(t, outside, sub)
 	if err := dst.Commit(tmp); err == nil {
 		t.Fatal("published after parent swap")
 	}
