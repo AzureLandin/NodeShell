@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -1037,19 +1037,22 @@ func (w *pausedWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-type deadlineFileWriter struct {
-	*os.File
+// deadlineConnWriter wraps a net.Conn instead of *os.File: Windows os.Pipe
+// handles are not reliably deadline-aware, while net.Pipe provides real
+// write deadlines across platforms and blocks until cancelled by the deadline.
+type deadlineConnWriter struct {
+	net.Conn
 	entered chan struct{}
 	exited  chan struct{}
 }
 
-func (w *deadlineFileWriter) Write(p []byte) (int, error) {
+func (w *deadlineConnWriter) Write(p []byte) (int, error) {
 	if bytes.Contains(p, []byte(`"id":"init"`)) {
 		return len(p), nil
 	}
 	close(w.entered)
 	defer close(w.exited)
-	return w.File.Write(p)
+	return w.Conn.Write(p)
 }
 
 func TestServeBlockedStdoutCancelsAndDrainsBudget(t *testing.T) {
@@ -1059,12 +1062,9 @@ func TestServeBlockedStdoutCancelsAndDrainsBudget(t *testing.T) {
 			var writer io.Writer
 			var release func()
 			if deadline {
-				r, w, err := os.Pipe()
-				if err != nil {
-					t.Fatal(err)
-				}
+				r, w := net.Pipe()
 				t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
-				writer = &deadlineFileWriter{File: w, entered: entered, exited: exited}
+				writer = &deadlineConnWriter{Conn: w, entered: entered, exited: exited}
 			} else {
 				gate := make(chan struct{})
 				var once sync.Once
